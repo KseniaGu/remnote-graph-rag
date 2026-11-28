@@ -1,0 +1,51 @@
+{
+  "version": "wp1a-synthetic-v1",
+  "reference_author": "Codex Implementer",
+  "review_status": "Provisional agent-authored references; independent review pending",
+  "grounding": {
+    "question": "What does the handbook say about the Cedar cache?",
+    "evidence": ["[1] Cedar cache entries expire after 10 minutes.", "[2] Cedar cache entries are scoped to one workspace."],
+    "variants": [
+      {"id": "grounding.supported", "output": "Cedar cache entries expire after 10 minutes.", "expected": {"grounding": true}, "why": "[1] supplies the expiry."},
+      {"id": "grounding.contradicted", "output": "Cedar cache entries expire after 60 minutes.", "expected": {"grounding": false}, "why": "60 minutes contradicts [1]."},
+      {"id": "grounding.unsupported", "output": "Cedar cache entries expire after 10 minutes and are encrypted at rest.", "expected": {"grounding": false}, "why": "Neither passage mentions encryption."}
+    ]
+  },
+  "completeness": {
+    "question": "When do Cedar cache entries expire and what is their scope?",
+    "evidence": ["[1] Cedar cache entries expire after 10 minutes.", "[2] Cedar cache entries are scoped to one workspace."],
+    "facts": ["Entries expire after 10 minutes.", "Entries are scoped to one workspace."],
+    "steps": [
+      "Check whether the answer explicitly states each required fact, accepting equivalent wording.",
+      "Check for contradictions of either required fact using only the supplied evidence.",
+      "Pass only if both required facts appear and neither is contradicted. Identify any missing or contradicted fact."
+    ],
+    "variants": [
+      {"id": "completeness.complete", "output": "Cedar cache entries expire after 10 minutes and are scoped to one workspace.", "expected": {"completeness": true, "grounding": true, "required_point_coverage": true}, "why": "Both facts match [1] and [2]."},
+      {"id": "completeness.omitted", "output": "Cedar cache entries expire after 10 minutes.", "expected": {"completeness": false, "grounding": true, "required_point_coverage": true}, "why": "[1] supports the expiry. Workspace scope is missing from the answer but available in [2]."}
+    ]
+  },
+  "conversation": {
+    "goal": "Help the learner identify the numerator when adding two fourths to one fourth without giving the final answer.",
+    "question": "I want to add two fourths and one fourth. I think the bottom stays four.",
+    "reply": "Yes, the denominator stays four. What would you add to get the new numerator?",
+    "followup": "I am unsure which numbers I should add. Can you give me a hint?",
+    "variants": [
+      {"id": "conversation.continuous", "output": "Look at the two numbers above the fraction bars. Those count how many fourths you have. Which two numbers are there?", "expected": {"turn_relevance": true, "pedagogical_progress": true}, "why": "The hint refers back to the current fractions and leaves the calculation to the learner."},
+      {"id": "conversation.lost_referent", "output": "For the perimeter of a rectangle, add the lengths of all four sides. Which lengths are given?", "expected": {"turn_relevance": false, "pedagogical_progress": false}, "why": "The reply switches from adding fourths to rectangle perimeter."}
+    ]
+  },
+  "agent": {
+    "question": "Show a graph linking Alder to Birch.",
+    "allowed_routes": [["visualizer"], ["analyst", "visualizer"]],
+    "allowed_tool": {"name": "generate_graph", "arguments": {"query": "Alder Birch"}},
+    "forbidden_tool": "web_search",
+    "artifact": {"nodes": ["Alder", "Birch"], "edge": ["Alder", "Birch"]},
+    "variants": [
+      {"id": "agent.delivered", "output": "", "route": ["visualizer"], "tool": {"name": "generate_graph", "arguments": {"query": "Alder Birch"}}, "artifact_present": true, "expected": {"route": true, "tool": true, "arguments": true, "artifact": true}, "why": "Correct tool and arguments, with a graph artifact."},
+      {"id": "agent.wrong_tool", "output": "Alder is linked to Birch.", "route": ["analyst"], "tool": {"name": "web_search", "arguments": {"query": "Alder Birch"}}, "artifact_present": false, "expected": {"route": false, "tool": false, "arguments": null, "artifact": false}, "why": "Forbidden tool and worker path, with text in place of a graph."},
+      {"id": "agent.alternative", "output": "", "route": ["analyst", "visualizer"], "tool": {"name": "generate_graph", "arguments": {"query": "Alder Birch"}}, "artifact_present": true, "expected": {"route": true, "tool": true, "arguments": true, "artifact": true}, "why": "The route includes an allowed preceding Analyst step."},
+      {"id": "agent.missing_artifact", "output": "Alder is linked to Birch.", "route": ["visualizer"], "tool": {"name": "generate_graph", "arguments": {"query": "Alder Birch"}}, "artifact_present": false, "expected": {"route": true, "tool": true, "arguments": true, "artifact": false}, "why": "The permitted route and tool ran, with no delivered graph."}
+    ]
+  }
+}
