@@ -82,7 +82,10 @@ separate and is neither read nor migrated. A local ledger cannot count other
 applications or prevent use of another checkout. Do not infer external quota or
 billing guarantees from it. HTTP 429 stops collection. Production quotas and
 per-turn retry limits remain in force. For Tavily, pass both `--allow-tavily`
-and a positive `--max-web-attempts`.
+and a positive `--max-web-attempts`. A selection that requires
+`deep_web_research` must supply both flags before the guard starts. Negative
+ceilings and positive ceilings without opt-in are rejected. A zero ceiling
+keeps web access disabled and is valid for selections without required web use.
 
 ## Regenerate the runtime scenario review
 
@@ -210,15 +213,34 @@ uv run --locked --group evaluation python scripts/evaluate_runtime_workflow.py j
 ```
 
 The quota model must match the selected runtime or judge model. For web cases,
-add `--allow-tavily --max-web-attempts N`. `--repetition N` selects one
-positive repetition; `--repetitions N` selects independent repetitions.
+add `--allow-tavily --max-web-attempts N` with a positive `N`. Choose one
+positive repetition with `--repetition N` or multiple independent repetitions
+with `--repetitions N`.
 `--capture-diagnostics` intentionally saves private callback details under the
 run's `diagnostics/` directory. The default evaluation root is ignored; custom
 `--output-dir` or `--evaluation-root` paths may not be ignored and must be kept
-private. Publication does not copy raw diagnostics. Judge results are also
-written incrementally to a private `partial_judge_results.jsonl`, so an HTTP 429
-or later failure does not erase earlier results. Use a new output directory for
-a separately authorized invocation.
+private. Publication does not copy raw diagnostics or checkpoints.
+
+Each live invocation claims its output directory before dispatch. A manifest or
+checkpoint, including an empty checkpoint from a stop during the first case,
+prevents reuse. Use a fresh directory for a separately authorized invocation.
+The runner atomically saves each completed record to the private
+`partial_runtime_records.jsonl` before starting the next case. After a stop,
+inspect the committed records offline with
+`load_runtime_records(Path("path/to/run/partial_runtime_records.jsonl"))` from
+`backend.evaluation.runtime_evaluation`. An ordinary CLI failure also writes a
+failed manifest. Cancellation or a hard stop may leave only the checkpoint
+and any enabled diagnostics. A dispatch can spend an attempt before its record
+is committed. The guard ledger retains that reservation.
+
+A completed live run has a registered completed manifest and canonical
+`runtime_records.jsonl` and `case_results.jsonl` files. The runner removes the
+checkpoint after registration. Before that manifest is committed, the batch
+contributes nothing to completed-run scorecards. Both `--source-run latest`
+and exact run-ID lookup skip it, even if canonical files exist.
+Judge results are also saved incrementally to a private
+`partial_judge_results.jsonl`, so an HTTP 429 or later failure preserves earlier
+results.
 
 The legacy `--records path/to/runtime_records.jsonl` input remains available.
 

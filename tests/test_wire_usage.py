@@ -19,7 +19,11 @@ from backend.evaluation.runtime_evaluation import (
     _judge_transport_boundary,
     score_runtime_record,
 )
-from backend.utils.chat_limits import get_current_chat_turn
+from backend.utils.chat_limits import (
+    ChatTurnContext,
+    bind_chat_turn,
+    get_current_chat_turn,
+)
 
 CASES = [
     ({"prompt_tokens": 8}, (8, None, None, None)),
@@ -34,6 +38,99 @@ CASES = [
         (None, None, None, None),
     ),
 ]
+
+
+@pytest.mark.parametrize(
+    "failure", ["setup", "attach", "teardown", "cancellation", None]
+)
+def test_controlled_capture_restores_hooks_and_prior_state(monkeypatch, failure):
+    from backend.workflows import learner
+
+    original_classifier = learner.is_transient_provider_error
+    monkeypatch.setattr(learner, "is_transient_provider_error", original_classifier)
+    prior_turn = ChatTurnContext(visitor_id="prior", session_id="prior")
+    error = RuntimeError(f"synthetic {failure} error")
+    cancellation = asyncio.CancelledError("synthetic capture cancellation")
+    unrelated = object()
+    removals = []
+
+    class Hooks(list):
+        def append(self, hook):
+            super().append(hook)
+            if failure == "attach" and self is failing_hooks:
+                raise error
+
+        def remove(self, hook):
+            removals.append(self)
+            if failure == "teardown" and self is failing_hooks:
+                raise error
+            super().remove(hook)
+
+    first_hooks = Hooks([unrelated])
+    failing_hooks = Hooks([unrelated])
+
+    class BrokenClient:
+        @property
+        def event_hooks(self):
+            assert len(first_hooks) == 2
+            raise error
+
+    def role(client):
+        return SimpleNamespace(
+            client=SimpleNamespace(
+                sdk_configuration=SimpleNamespace(async_client=client)
+            )
+        )
+
+    shared_client = SimpleNamespace(event_hooks={"response": first_hooks})
+    last_client = (
+        BrokenClient()
+        if failure == "setup"
+        else SimpleNamespace(event_hooks={"response": failing_hooks})
+    )
+
+    class Graph(FakeGraph):
+        async def astream_events(self, initial, config, version):
+            assert get_current_chat_turn() is not prior_turn
+            assert learner.is_transient_provider_error is not original_classifier
+            assert len(first_hooks) == len(failing_hooks) == 2
+            if failure == "cancellation":
+                raise cancellation
+            async for event in super().astream_events(initial, config, version):
+                yield event
+
+    instance = wrapper(Graph(current="synthetic answer"))
+    instance._workflow = SimpleNamespace(
+        orchestrator=role(shared_client),
+        retriever=role(shared_client),
+        analyst=role(last_client),
+    )
+    monkeypatch.setattr(runtime_live, "get_workflow", lambda: instance)
+
+    async def run():
+        with bind_chat_turn(prior_turn):
+            if failure:
+                expected = cancellation if failure == "cancellation" else error
+                with pytest.raises(type(expected)) as raised:
+                    await runtime_live.run_controlled_live_scenario(make_scenario())
+                assert raised.value is expected
+            else:
+                record = await runtime_live.run_controlled_live_scenario(
+                    make_scenario()
+                )
+                assert record.final_response == "synthetic answer"
+            assert get_current_chat_turn() is prior_turn
+            assert learner.is_transient_provider_error is original_classifier
+        assert get_current_chat_turn() is None
+
+    asyncio.run(run())
+    assert first_hooks == [unrelated]
+    assert [id(hooks) for hooks in removals].count(id(first_hooks)) == 1
+    assert [id(hooks) for hooks in removals].count(id(failing_hooks)) == (
+        0 if failure == "setup" else 1
+    )
+    assert len(failing_hooks) == (2 if failure == "teardown" else 1)
+    assert failing_hooks[0] is unrelated
 
 
 def _adapter(usage):

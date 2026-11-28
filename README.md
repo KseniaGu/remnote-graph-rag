@@ -76,6 +76,8 @@ The [evaluation overview](reports/evaluation/README.md) and [detailed system rep
 
 The [separate optimization experiment](reports/evaluation/experiments/README.md) compares retrieval variants and does not supply system-evaluation scores.
 
+Controlled live evaluations use a fresh output directory and keep a private checkpoint of completed observations if a batch stops. Cases requiring web research need `--allow-tavily` and a positive `--max-web-attempts`. [Runtime evaluation guide](docs/runtime_evaluation.md#commands)
+
 | Documentation | Purpose |
 | --- | --- |
 | [Project overview](docs/project_overview.md) | Architecture, configuration and offline checks |

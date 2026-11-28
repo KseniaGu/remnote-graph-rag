@@ -439,6 +439,18 @@ optional diagnostics in ignored private directories; custom output paths are not
 automatically ignored. Live and judge runs are optional and require provider
 confirmation. A failed, interrupted or skipped run is not a quality score.
 
+Use a fresh output directory for each authorized live invocation. A manifest
+or checkpoint blocks reuse, even if the checkpoint is empty. After a stop,
+inspect committed observations from the private `partial_runtime_records.jsonl`
+with the runtime record loader. Attempts spent before a record was committed
+remain in the guard ledger. Completed-run reports and automatic judge selection
+require a completed manifest for these runs. See the
+[runtime evaluation commands](runtime_evaluation.md#commands).
+
+Selections requiring `deep_web_research` must supply `--allow-tavily` and a
+positive `--max-web-attempts` before any execution. A positive ceiling requires
+opt-in, and a zero ceiling keeps web access disabled.
+
 ## Publishing saved observations
 
 To reproduce the public October report without new measurements, use the
@@ -553,7 +565,7 @@ ignored in `data/evaluation`.
 | Offline | `--trace-export PATH` | Select an exact LangSmith export |
 | Offline/live | `--framework agentevals` | Add non-gating strict trajectory comparison |
 | Live/judge | `--provider-quota PATH --max-provider-attempts N` | Fresh quota observation and explicit per-run attempt ceiling |
-| Live | `--max-web-attempts N` | Per-run web attempt ceiling, combined with `--allow-tavily` |
+| Live | `--max-web-attempts N` | Nonnegative per-run web attempt ceiling. A positive ceiling requires `--allow-tavily` and is mandatory for required-web cases |
 | Live | repeated `--case-id` | Select explicit workflow executions |
 | Live | `--repetitions N` | Measure stochastic reliability |
 | Live | `--allow-tavily` | Acknowledge expected web-provider use |

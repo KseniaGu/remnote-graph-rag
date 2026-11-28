@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -19,6 +20,7 @@ if str(ROOT) not in sys.path:
 from backend.configs.search import KnowledgeGraphSearchSettings  # noqa: E402
 from backend.evaluation.evaluation_reporting import (  # noqa: E402
     DEFAULT_EVALUATION_ROOT,
+    LIVE_RUNTIME_CHECKPOINT,
     allocate_run_dir,
     current_evaluation_fingerprint,
     is_evaluation_report_schema,
@@ -29,6 +31,7 @@ from backend.evaluation.request_guard import EvaluationGuard  # noqa: E402
 from backend.evaluation.runtime_evaluation import (  # noqa: E402
     SEMANTIC_JUDGE_OUTPUT_TOKEN_LIMITS,
     SEMANTIC_JUDGE_RUBRICS,
+    RuntimeRecord,
     evaluate_with_agentevals,
     evaluate_with_openevals_judge,
     load_runtime_records,
@@ -101,7 +104,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     live.add_argument(
         "--allow-tavily",
         action="store_true",
-        help="Allow cases whose contract requires deep_web_research.",
+        help="Allow Tavily with a positive --max-web-attempts (required by web cases).",
     )
     live.add_argument(
         "--allow-expanded-live-suite",
@@ -166,12 +169,18 @@ def _add_budget_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _evaluation_session(args: argparse.Namespace, output_dir: Path) -> EvaluationGuard:
-    if (output_dir / "manifest.json").exists() or (
-        output_dir / "partial_judge_results.jsonl"
-    ).exists():
-        args._active_output_dir = None
-        raise ValueError("evaluation output already has a manifest")
+def _require_unused_output(output_dir: Path) -> None:
+    for name in (
+        "manifest.json",
+        LIVE_RUNTIME_CHECKPOINT,
+        "partial_judge_results.jsonl",
+    ):
+        path = output_dir / name
+        if path.exists() or path.is_symlink():
+            raise ValueError(f"evaluation output already contains {name}: {output_dir}")
+
+
+def _evaluation_session(args: argparse.Namespace) -> EvaluationGuard:
     if args.provider_quota is None or args.max_provider_attempts is None:
         raise ValueError(
             "live/judge requires --provider-quota and --max-provider-attempts"
@@ -194,15 +203,40 @@ def _evaluation_session(args: argparse.Namespace, output_dir: Path) -> Evaluatio
         bool(getattr(args, "allow_tavily", False))
         and getattr(args, "max_web_attempts", 0) > 0
     )
-    args._budget = guard
     return guard
 
 
 @asynccontextmanager
 async def _live_session(args: argparse.Namespace, output_dir: Path):
-    async with _evaluation_session(args, output_dir) as guard:
+    _require_unused_output(output_dir)
+    async with _evaluation_session(args) as guard:
+        # Recheck under the shared guard in case another run claimed it first.
+        _require_unused_output(output_dir)
+        os.makedirs(output_dir, mode=0o700, exist_ok=True)
+        checkpoint = output_dir / LIVE_RUNTIME_CHECKPOINT
+        fd = os.open(checkpoint, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        args._active_output_dir = output_dir
+        args._budget = guard
+        os.close(fd)
         with bind_evaluation_budget(guard):
-            yield guard
+            yield guard, checkpoint
+
+
+def _checkpoint_live_records(path: Path, records: list[RuntimeRecord]) -> None:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            for record in records:
+                handle.write(record.model_dump_json(exclude_none=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
@@ -309,10 +343,16 @@ async def run_live(args: argparse.Namespace) -> int:
         for scenario in selected
         if "deep_web_research" in scenario.expectations.required_tools
     ]
-    if tavily_cases and not args.allow_tavily:
-        raise ValueError(
-            "Tavily is disabled; add --allow-tavily for: " + ", ".join(tavily_cases)
-        )
+    missing_web_flags = []
+    if not args.allow_tavily and (tavily_cases or args.max_web_attempts > 0):
+        missing_web_flags.append("--allow-tavily")
+    if tavily_cases and args.max_web_attempts <= 0:
+        missing_web_flags.append("a positive --max-web-attempts")
+    if missing_web_flags:
+        cases = f" for {', '.join(tavily_cases)}" if tavily_cases else ""
+        raise ValueError(f"Tavily requires {' and '.join(missing_web_flags)}{cases}")
+    if args.max_web_attempts < 0:
+        raise ValueError("--max-web-attempts must be nonnegative")
 
     search_settings = KnowledgeGraphSearchSettings()
     if search_settings.analyst_retrieval_mode != "legacy_vector_context":
@@ -323,9 +363,7 @@ async def run_live(args: argparse.Namespace) -> int:
         raise ValueError("runtime evaluation requires optimized Visualizer mode")
 
     output_dir = args.output_dir or _default_output_dir("live", args.evaluation_root)
-    args._active_output_dir = output_dir
-
-    async with _live_session(args, output_dir) as budget:
+    async with _live_session(args, output_dir) as (budget, checkpoint):
         max_expected_provider_calls = sum(
             scenario.expectations.budgets.max_provider_attempts or 6
             for scenario in selected
@@ -334,7 +372,7 @@ async def run_live(args: argparse.Namespace) -> int:
             "Controlled live plan: "
             f"cases={[scenario.id for scenario in selected]}, repetitions={repetitions}, "
             f"maximum configured provider attempts={max_expected_provider_calls}, "
-            f"Tavily={'enabled' if args.allow_tavily else 'disabled'}, judge=disabled."
+            f"Tavily={'enabled' if budget.allow_tavily else 'disabled'}, judge=disabled."
         )
 
         records = []
@@ -354,6 +392,7 @@ async def run_live(args: argparse.Namespace) -> int:
                 )
                 record.provenance["evaluation_guard"] = budget.provenance()
                 records.append(record)
+                _checkpoint_live_records(checkpoint, records)
         results = [
             score_runtime_record(scenario_by_id[record.scenario_id], record)
             for record in records
@@ -364,7 +403,6 @@ async def run_live(args: argparse.Namespace) -> int:
                 evaluate_with_agentevals(scenario_by_id[record.scenario_id], record)
                 for record in records
             ]
-        output_dir = args._active_output_dir
         summary = write_runtime_artifacts(
             output_dir,
             records,
@@ -390,6 +428,7 @@ async def run_live(args: argparse.Namespace) -> int:
             },
             evaluation_root=args.evaluation_root,
         )
+        checkpoint.unlink()
         actual_attempts = (
             sum(record.usage.provider_attempts for record in records)
             if all(record.usage.provider_attempts is not None for record in records)
@@ -404,6 +443,14 @@ async def run_live(args: argparse.Namespace) -> int:
         return 0
 
 
+def _run_manifest(path: Path) -> dict:
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+    return manifest if isinstance(manifest, dict) else {}
+
+
 def _resolve_source_records(
     source_run: str | None,
     records_path: Path | None,
@@ -415,13 +462,21 @@ def _resolve_source_records(
     run_root = evaluation_root / "runs"
     if source_run != "latest":
         candidate = run_root / str(source_run) / "runtime_records.jsonl"
+        if (candidate.parent / LIVE_RUNTIME_CHECKPOINT).exists():
+            manifest = _run_manifest(candidate.parent / "manifest.json")
+            if (
+                not is_evaluation_report_schema(manifest.get("report_schema_version"))
+                or manifest.get("run_kind") != "live"
+                or manifest.get("status") != "completed"
+            ):
+                raise ValueError(f"runtime source run is incomplete: {source_run}")
         if not candidate.is_file():
             raise ValueError(f"runtime source run not found: {source_run}")
         return candidate
     current_fingerprint = current_evaluation_fingerprint()
     candidates: list[tuple[str, Path]] = []
     for manifest_path in run_root.glob("*/manifest.json"):
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = _run_manifest(manifest_path)
         candidate = manifest_path.parent / "runtime_records.jsonl"
         if (
             not is_evaluation_report_schema(manifest.get("report_schema_version"))
@@ -446,7 +501,7 @@ def run_judge(args: argparse.Namespace) -> int:
         raise ValueError("--repetition must be positive")
 
     output_dir = args.output_dir or _default_output_dir("judge", args.evaluation_root)
-    args._active_output_dir = output_dir
+    _require_unused_output(output_dir)
 
     scenarios = load_runtime_scenarios(args.scenarios)
     scenario_by_id = {scenario.id: scenario for scenario in scenarios}
@@ -522,9 +577,12 @@ def run_judge(args: argparse.Namespace) -> int:
         f"output_limits={output_limits}, retries=0."
     )
     with (
-        _evaluation_session(args, output_dir) as budget,
+        _evaluation_session(args) as budget,
         bind_evaluation_budget(budget),
     ):
+        _require_unused_output(output_dir)
+        args._active_output_dir = output_dir
+        args._budget = budget
         judge_results = []
         for scenario, record, dimension in jobs:
             judge_settings = settings.model_copy(
@@ -562,7 +620,6 @@ def run_judge(args: argparse.Namespace) -> int:
         attempted_calls = sum(
             (result.usage.provider_attempts or 0) for result in judge_results
         )
-        output_dir = args._active_output_dir
         write_runtime_artifacts(
             output_dir,
             published_records,
@@ -617,14 +674,9 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(run_live(args))
     except (OSError, ValueError, RuntimeError) as exc:
         output_dir = getattr(args, "_active_output_dir", None)
-        manifest_path = output_dir / "manifest.json" if output_dir is not None else None
-        completed = (
-            manifest_path is not None
-            and manifest_path.is_file()
-            and json.loads(manifest_path.read_text(encoding="utf-8")).get("status")
-            == "completed"
-        )
-        if output_dir is not None and not completed:
+        if output_dir is not None and (
+            _run_manifest(output_dir / "manifest.json").get("status") != "completed"
+        ):
             register_failed_run(
                 output_dir,
                 run_kind=args.command,

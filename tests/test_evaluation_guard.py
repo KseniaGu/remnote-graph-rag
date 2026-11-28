@@ -1,8 +1,18 @@
+import json
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from synthetic_runtime import make_scenario
 
+from backend.evaluation import evaluation_reporting
 from backend.evaluation.request_guard import EvaluationGuard, EvaluationGuardExceeded
+from backend.evaluation.runtime_evaluation import RuntimeRecord, load_runtime_records
+from backend.utils.chat_limits import (
+    EvaluationBudgetUnavailable,
+    current_evaluation_budget,
+)
+from scripts import evaluate_runtime_workflow as cli
 
 
 def quota(observed_at, remaining=5):
@@ -267,7 +277,7 @@ def test_live_cli_uses_guard_at_workflow_boundary(tmp_path, monkeypatch):
     monkeypatch.setattr(
         cli,
         "_evaluation_session",
-        lambda args, output: EvaluationGuard(ledger, quota=observation, max_attempts=1),
+        lambda args: EvaluationGuard(ledger, quota=observation, max_attempts=1),
     )
     limits = ChatLimitService(settings=ChatLimitsSettings(_env_file=None))
 
@@ -323,7 +333,7 @@ def test_judge_429_preserves_private_partial_diagnostics(tmp_path, monkeypatch):
     monkeypatch.setattr(
         cli,
         "_evaluation_session",
-        lambda args, output: EvaluationGuard(
+        lambda args: EvaluationGuard(
             tmp_path / "guard.json", quota=quota(datetime.now(UTC)), max_attempts=1
         ),
     )
@@ -369,3 +379,291 @@ def test_judge_429_preserves_private_partial_diagnostics(tmp_path, monkeypatch):
     assert (
         '"http_status_code":429' in (output / "partial_judge_results.jsonl").read_text()
     )
+
+
+@pytest.fixture
+def live_batch(tmp_path, monkeypatch):
+    cases = [make_scenario(id="synthetic_first"), make_scenario(id="synthetic_second")]
+    evaluation_root = tmp_path / "evaluation"
+    output = evaluation_root / "runs" / "synthetic-live"
+    guard = EvaluationGuard(
+        tmp_path / "guard.json", quota=quota(datetime.now(UTC)), max_attempts=4
+    )
+
+    def session(args):
+        guard.max_web_attempts = args.max_web_attempts
+        guard.allow_tavily = args.allow_tavily and args.max_web_attempts > 0
+        return guard
+
+    monkeypatch.setattr(cli, "load_runtime_scenarios", lambda path: cases)
+    monkeypatch.setattr(cli, "_evaluation_session", Mock(side_effect=session))
+    argv = [
+        "live",
+        "--confirm-provider-calls",
+        "--output-dir",
+        str(output),
+        "--evaluation-root",
+        str(evaluation_root),
+        "--repetition",
+        "2",
+    ]
+    return cases, output, evaluation_root, guard, argv
+
+
+async def _synthetic_observation(scenario, *, repetition, **kwargs):
+    guard = current_evaluation_budget()
+    guard.reserve("llm", provider="openrouter", model="test/model")
+    return RuntimeRecord(
+        scenario_id=scenario.id,
+        scenario_version=scenario.version,
+        run_id=f"observation-{scenario.id}",
+        repetition=repetition,
+        source_mode="controlled_live",
+        input=scenario.input,
+        usage={"provider_attempts": 1},
+    )
+
+
+def test_live_checkpoints_observation_before_later_budget_stop(
+    live_batch, monkeypatch, capsys
+):
+    cases, output, evaluation_root, guard, argv = live_batch
+    checkpoint = output / "partial_runtime_records.jsonl"
+
+    async def stop_second(scenario, **kwargs):
+        if scenario == cases[1]:
+            assert len(load_runtime_records(checkpoint)) == 1
+            current_evaluation_budget().reserve(
+                "llm", provider="openrouter", model="test/model"
+            )
+            raise EvaluationBudgetUnavailable("synthetic provider stop")
+        return await _synthetic_observation(scenario, **kwargs)
+
+    workflow = AsyncMock(side_effect=stop_second)
+    monkeypatch.setattr(cli, "run_controlled_live_scenario", workflow)
+    argv += ["--case-id", cases[0].id, "--case-id", cases[1].id]
+    assert cli.main(argv) == 2
+    assert "synthetic provider stop" in capsys.readouterr().err
+    (saved,) = load_runtime_records(checkpoint)
+    assert (saved.scenario_id, saved.repetition, saved.run_id) == (
+        cases[0].id,
+        2,
+        "observation-synthetic_first",
+    )
+    assert saved.usage.provider_attempts == 1
+    assert saved.provenance["evaluation_guard"] == {
+        "provider_attempts": 1,
+        "web_attempts": 0,
+    }
+    assert checkpoint.stat().st_mode & 0o777 == 0o600
+    manifest = json.loads((output / "manifest.json").read_text())
+    assert manifest["status"] == "failed"
+    assert manifest["configuration_snapshot"]["executor_configuration"][
+        "evaluation_budget"
+    ] == {"provider_attempts": 2, "web_attempts": 0}
+    day = json.loads(guard.path.read_text())["days"][guard.day]
+    assert len(day["reservations"]) == 2
+    assert not (output / "runtime_records.jsonl").exists()
+    assert not (evaluation_root / "latest.json").exists()
+    assert cli.main(argv) == 2
+    assert workflow.await_count == 2
+    assert json.loads((output / "manifest.json").read_text()) == manifest
+
+
+@pytest.mark.parametrize(
+    ("artifact", "payload"),
+    [
+        ("partial_runtime_records.jsonl", b""),
+        ("partial_runtime_records.jsonl", b'{"fixture":"prior snapshot"}\n'),
+        ("manifest.json", b'{"status":"failed"}\n'),
+        ("partial_judge_results.jsonl", b"judge fixture\n"),
+    ],
+)
+def test_live_refuses_existing_run_artifacts(
+    live_batch, monkeypatch, artifact, payload
+):
+    cases, _, _, guard, argv = live_batch
+    custom = guard.path.parent / "custom"
+    custom.mkdir()
+    (custom / artifact).write_bytes(payload)
+    workflow = AsyncMock(side_effect=AssertionError("unexpected workflow dispatch"))
+    monkeypatch.setattr(cli, "run_controlled_live_scenario", workflow)
+    assert cli.main([*argv, "--output-dir", str(custom), "--case-id", cases[0].id]) == 2
+    workflow.assert_not_awaited()
+    assert {path.name: path.read_bytes() for path in custom.iterdir()} == {
+        artifact: payload
+    }
+    assert not guard.path.exists()
+
+
+def test_live_lock_rejection_leaves_owner_artifacts_alone(live_batch, monkeypatch):
+    cases, output, _, guard, argv = live_batch
+    workflow = AsyncMock(side_effect=AssertionError("unexpected workflow dispatch"))
+    monkeypatch.setattr(cli, "run_controlled_live_scenario", workflow)
+    with EvaluationGuard(guard.path, quota=guard.quota, max_attempts=1) as owner:
+        assert cli.main([*argv, "--case-id", cases[0].id]) == 2
+        assert owner.attempts == guard.attempts == 0
+        assert not output.exists()
+    workflow.assert_not_awaited()
+
+
+def test_live_failed_checkpoint_commit_keeps_last_snapshot(live_batch, monkeypatch):
+    cases, output, _, guard, argv = live_batch
+    cases.append(make_scenario(id="synthetic_third"))
+    workflow = AsyncMock(side_effect=_synthetic_observation)
+    monkeypatch.setattr(cli, "run_controlled_live_scenario", workflow)
+    checkpoint = output / "partial_runtime_records.jsonl"
+    replace = cli.os.replace
+
+    def fail_second_commit(source, destination):
+        if destination == checkpoint and workflow.await_count == 2:
+            raise OSError("synthetic checkpoint commit failure")
+        return replace(source, destination)
+
+    monkeypatch.setattr(cli.os, "replace", fail_second_commit)
+    assert (
+        cli.main(argv + [flag for case in cases for flag in ("--case-id", case.id)])
+        == 2
+    )
+    assert workflow.await_count == guard.attempts == 2
+    (saved,) = load_runtime_records(checkpoint)
+    assert saved.scenario_id == cases[0].id
+    assert {path.name for path in output.iterdir()} == {
+        "manifest.json",
+        "partial_runtime_records.jsonl",
+    }
+
+
+def test_live_interrupted_before_registration_is_not_selectable(
+    live_batch, monkeypatch
+):
+    cases, output, evaluation_root, _, argv = live_batch
+    workflow = AsyncMock(side_effect=_synthetic_observation)
+    monkeypatch.setattr(cli, "run_controlled_live_scenario", workflow)
+    monkeypatch.setattr(
+        cli, "register_completed_run", Mock(side_effect=KeyboardInterrupt)
+    )
+    argv += ["--case-id", cases[0].id]
+    with pytest.raises(KeyboardInterrupt):
+        cli.main(argv)
+
+    canonical = output / "runtime_records.jsonl"
+    for source in (output.name, "latest"):
+        with pytest.raises(ValueError):
+            cli._resolve_source_records(source, None, evaluation_root, [cases[0].id])
+    assert evaluation_reporting.build_evaluation_reports(evaluation_root) == {}
+    checkpoint = output / "partial_runtime_records.jsonl"
+    assert load_runtime_records(checkpoint) == load_runtime_records(canonical)
+    assert (
+        cli._resolve_source_records(None, checkpoint, evaluation_root, []) == checkpoint
+    )
+    before = {path.name: path.read_bytes() for path in output.iterdir()}
+    assert cli.main(argv) == 2
+    assert {path.name: path.read_bytes() for path in output.iterdir()} == before
+    workflow.assert_awaited_once()
+
+
+@pytest.mark.parametrize("framework", ["none", "agentevals"])
+def test_live_success_registers_canonical_artifacts_once(
+    live_batch, monkeypatch, framework
+):
+    if framework == "agentevals":
+        pytest.importorskip("agentevals")
+    cases, output, evaluation_root, guard, argv = live_batch
+    monkeypatch.setattr(cli, "run_controlled_live_scenario", _synthetic_observation)
+    argv += ["--framework", framework]
+    argv += [flag for case in cases for flag in ("--case-id", case.id)]
+    assert cli.main(argv) == 0
+
+    canonical = output / "runtime_records.jsonl"
+    records = load_runtime_records(canonical)
+    results = [
+        json.loads(line)
+        for line in (output / "case_results.jsonl").read_text().splitlines()
+    ]
+    expected = [(case.id, 2, f"observation-{case.id}") for case in cases]
+    assert [(r.scenario_id, r.repetition, r.run_id) for r in records] == expected
+    assert [
+        (r["scenario_id"], r["repetition"], r["run_id"]) for r in results
+    ] == expected
+    assert [r.provenance["evaluation_guard"]["provider_attempts"] for r in records] == [
+        1,
+        2,
+    ]
+    manifest = json.loads((output / "manifest.json").read_text())
+    assert manifest["status"] == "completed"
+    assert manifest["framework"] == framework
+    assert (
+        manifest["record_count"]
+        == manifest["runtime_provider_attempts"]
+        == guard.attempts
+        == 2
+    )
+    assert "partial_runtime_records.jsonl" not in manifest["artifacts"]
+    assert not (output / "partial_runtime_records.jsonl").exists()
+    if framework == "agentevals":
+        checks = json.loads((output / "framework_results.json").read_text())
+        assert [(row["scenario_id"], row["run_id"]) for row in checks] == [
+            (case_id, run_id) for case_id, _, run_id in expected
+        ]
+    report = json.loads((evaluation_root / "latest.json").read_text())
+    assert report["contributing_run_ids"] == [output.name]
+    assert report["runtime_task_behavior"]["run_count"] == 2
+    for source in (output.name, "latest"):
+        assert (
+            cli._resolve_source_records(
+                source, None, evaluation_root, [case.id for case in cases]
+            )
+            == canonical
+        )
+    legacy = output.with_name("legacy") / canonical.name
+    legacy.parent.mkdir()
+    legacy.write_bytes(canonical.read_bytes())
+    assert cli._resolve_source_records("legacy", None, evaluation_root, []) == legacy
+    assert cli.main(argv) == 2
+    assert guard.attempts == 2
+
+
+@pytest.mark.parametrize(
+    ("selected", "flags", "messages"),
+    [
+        ((1,), [], ["synthetic_second", "--allow-tavily", "--max-web-attempts"]),
+        ((1,), ["--allow-tavily"], ["synthetic_second", "--max-web-attempts"]),
+        (
+            (0, 1),
+            ["--allow-tavily", "--max-web-attempts", "0"],
+            ["synthetic_second", "--max-web-attempts"],
+        ),
+        ((0,), ["--max-web-attempts", "1"], ["--allow-tavily"]),
+        ((0,), ["--allow-tavily", "--max-web-attempts", "-1"], ["--max-web-attempts"]),
+        ((1,), ["--allow-tavily", "--max-web-attempts", "1"], []),
+        ((0,), [], []),
+        ((0,), ["--allow-tavily"], []),
+    ],
+)
+def test_live_tavily_preflight(
+    live_batch, monkeypatch, capsys, selected, flags, messages
+):
+    cases, output, _, guard, argv = live_batch
+    cases[1].expectations.required_tools = ["deep_web_research"]
+    workflow = AsyncMock(side_effect=_synthetic_observation)
+    monkeypatch.setattr(cli, "run_controlled_live_scenario", workflow)
+    if messages:
+        cli._evaluation_session.side_effect = AssertionError("unexpected guard entry")
+        workflow.side_effect = AssertionError("unexpected workflow initialization")
+    args = argv + [
+        flag for index in selected for flag in ("--case-id", cases[index].id)
+    ]
+    assert cli.main(args + flags) == (2 if messages else 0)
+    if messages:
+        error = capsys.readouterr().err
+        assert all(message in error for message in messages)
+        cli._evaluation_session.assert_not_called()
+        workflow.assert_not_awaited()
+        assert not output.exists()
+        assert not guard.path.exists()
+        assert guard.attempts == guard.web_attempts == 0
+    else:
+        workflow.assert_awaited_once()
+        assert guard.attempts == 1
+        assert guard.allow_tavily is (selected == (1,))

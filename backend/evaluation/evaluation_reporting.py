@@ -19,6 +19,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_EVALUATION_ROOT = ROOT / "data" / "evaluation"
 DEFAULT_REPORTS_ROOT = ROOT / "reports" / "evaluation"
+LIVE_RUNTIME_CHECKPOINT = "partial_runtime_records.jsonl"
 REPORT_SCHEMA_VERSION = "graph-rag-evaluation"
 DETERMINISTIC_RUN_KINDS = {"retrieval", "offline"}
 RUNTIME_RUN_KINDS = {"offline", "live"}
@@ -159,7 +160,9 @@ def register_completed_run(
         "invocation": _redact(invocation),
         "configuration_snapshot": snapshot,
         "artifacts": sorted(
-            path.name for path in output_dir.iterdir() if path.is_file()
+            path.name
+            for path in output_dir.iterdir()
+            if path.is_file() and path.name != LIVE_RUNTIME_CHECKPOINT
         ),
     }
     _write_json(manifest_path, manifest)

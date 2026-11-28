@@ -8,7 +8,7 @@ import re
 import time
 import traceback
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -34,10 +34,9 @@ from backend.utils.chat_limits import (
     ChatTurnContext,
     EvaluationBudgetExceeded,
     EvaluationBudgetUnavailable,
+    bind_chat_turn,
     current_evaluation_budget,
     provider_status_code,
-    reset_current_chat_turn,
-    set_current_chat_turn,
 )
 from backend.workflows.learner_reflex import ReflexLearnerWorkflow
 
@@ -68,7 +67,6 @@ def _disable_tavily_transport_retries(wrapper: ReflexLearnerWorkflow) -> None:
 @contextmanager
 def _capture_openrouter_wire_usage(wrapper: ReflexLearnerWorkflow):
     """Observe JSON usage on evaluation clients without reading streaming bodies."""
-    hooks = []
     seen = set()
     captured: dict[str, dict[str, Any] | None] = {}
 
@@ -105,6 +103,10 @@ def _capture_openrouter_wire_usage(wrapper: ReflexLearnerWorkflow):
             # Diagnostics must never change request behavior or expose payloads.
             return
 
+    def remove_hook(entries) -> None:
+        if after_response in entries:
+            entries.remove(after_response)
+
     def visit(value: Any) -> None:
         if value is None or id(value) in seen:
             return
@@ -115,8 +117,8 @@ def _capture_openrouter_wire_usage(wrapper: ReflexLearnerWorkflow):
             entries = client.event_hooks["response"]
             if id(entries) not in seen:
                 seen.add(id(entries))
+                cleanup.callback(remove_hook, entries)
                 entries.append(after_response)
-                hooks.append(entries)
         for attr in ("bound", "steps", "steps__"):
             child = getattr(value, attr, None)
             if isinstance(child, dict):
@@ -128,22 +130,19 @@ def _capture_openrouter_wire_usage(wrapper: ReflexLearnerWorkflow):
             elif child is not None:
                 visit(child)
 
-    workflow = getattr(wrapper, "_workflow", None)
-    for role in (
-        "orchestrator",
-        "retriever",
-        "researcher_with_tools",
-        "researcher_structured",
-        "analyst",
-        "mentor",
-        "visualizer",
-    ):
-        visit(getattr(workflow, role, None))
-    try:
+    with ExitStack() as cleanup:
+        workflow = getattr(wrapper, "_workflow", None)
+        for role in (
+            "orchestrator",
+            "retriever",
+            "researcher_with_tools",
+            "researcher_structured",
+            "analyst",
+            "mentor",
+            "visualizer",
+        ):
+            visit(getattr(workflow, role, None))
         yield captured
-    finally:
-        for entries in hooks:
-            entries.remove(after_response)
 
 
 def _raise_capacity_stop(exc: BaseException) -> None:
@@ -257,184 +256,188 @@ async def run_controlled_live_scenario(
     final_state: dict[str, Any] = {}
     trace_status = "success"
     started = time.monotonic()
-    turn_token = set_current_chat_turn(turn_context)
-    retry_guard = _evaluation_retry_guard()
-    retry_guard.__enter__()
-    wire_guard = _capture_openrouter_wire_usage(wrapper)
-    wire_usage_by_id = wire_guard.__enter__()
-    try:
-        async for event in graph.astream_events(
-            initial_state, config=config, version="v2"
-        ):
-            event_type = str(event.get("event") or "")
-            name = str(event.get("name") or "")
-            event_run_id = str(event.get("run_id") or "")
-            metadata = (
-                event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
-            )
-            node = str(metadata.get("langgraph_node") or "")
-            data = event.get("data") if isinstance(event.get("data"), dict) else {}
-
-            if diagnostics_path is not None:
-                _write_live_diagnostic(diagnostics_path, event, turn_context)
-
-            if (
-                event_type == "on_chain_start"
-                and name == node
-                and node
-                in {
-                    "orchestrator",
-                    "retriever",
-                    "researcher",
-                    "analyst",
-                    "mentor",
-                    "visualizer",
-                }
+    with (
+        bind_chat_turn(turn_context),
+        _evaluation_retry_guard(),
+        _capture_openrouter_wire_usage(wrapper) as wire_usage_by_id,
+    ):
+        try:
+            async for event in graph.astream_events(
+                initial_state, config=config, version="v2"
             ):
-                if not agent_sequence or agent_sequence[-1] != node:
-                    agent_sequence.append(node)
-            elif event_type == "on_chain_end" and name == node:
-                output = data.get("output")
-                if isinstance(output, dict):
-                    if node == "orchestrator" and output.get("next_step"):
-                        route_decisions.append(str(output["next_step"]))
-                    if node == "retriever" and output.get("retrieval_status"):
-                        retrieval_statuses.append(str(output["retrieval_status"]))
-            elif event_type == "on_tool_start":
-                arguments = (
-                    _redact_mapping(data["input"])
-                    if isinstance(data.get("input"), dict)
+                event_type = str(event.get("event") or "")
+                name = str(event.get("name") or "")
+                event_run_id = str(event.get("run_id") or "")
+                metadata = (
+                    event.get("metadata")
+                    if isinstance(event.get("metadata"), dict)
                     else {}
                 )
-                tools_by_run_id[event_run_id] = ToolObservation(
-                    run_id=event_run_id,
-                    name=name,
-                    node=node,
-                    arguments=arguments,
-                    status="running",
-                )
-            elif event_type in {"on_tool_end", "on_tool_error"}:
-                observation = tools_by_run_id.get(event_run_id)
-                if observation is None:
-                    observation = ToolObservation(
+                node = str(metadata.get("langgraph_node") or "")
+                data = event.get("data") if isinstance(event.get("data"), dict) else {}
+
+                if diagnostics_path is not None:
+                    _write_live_diagnostic(diagnostics_path, event, turn_context)
+
+                if (
+                    event_type == "on_chain_start"
+                    and name == node
+                    and node
+                    in {
+                        "orchestrator",
+                        "retriever",
+                        "researcher",
+                        "analyst",
+                        "mentor",
+                        "visualizer",
+                    }
+                ):
+                    if not agent_sequence or agent_sequence[-1] != node:
+                        agent_sequence.append(node)
+                elif event_type == "on_chain_end" and name == node:
+                    output = data.get("output")
+                    if isinstance(output, dict):
+                        if node == "orchestrator" and output.get("next_step"):
+                            route_decisions.append(str(output["next_step"]))
+                        if node == "retriever" and output.get("retrieval_status"):
+                            retrieval_statuses.append(str(output["retrieval_status"]))
+                elif event_type == "on_tool_start":
+                    arguments = (
+                        _redact_mapping(data["input"])
+                        if isinstance(data.get("input"), dict)
+                        else {}
+                    )
+                    tools_by_run_id[event_run_id] = ToolObservation(
                         run_id=event_run_id,
                         name=name,
                         node=node,
+                        arguments=arguments,
+                        status="running",
                     )
-                    tools_by_run_id[event_run_id] = observation
-                observation.status = (
-                    "success" if event_type == "on_tool_end" else "error"
-                )
-                output = _tool_evaluation_output(name, data.get("output"))
-                observation.evidence_ids = sorted(_find_evidence_ids(output))
-                observation.bounded_evidence = _bounded_evidence_from_tool_output(
-                    output,
-                    tool_name=name,
-                    arguments=observation.arguments,
-                )
-                if name == "get_subgraphs_to_visualize" and event_type == "on_tool_end":
-                    raw_graph_output = output
-                if event_type == "on_tool_error":
-                    tool_error = data.get("error")
-                    if isinstance(
-                        tool_error,
-                        (EvaluationBudgetExceeded, EvaluationBudgetUnavailable),
-                    ):
-                        raise tool_error
-                    if isinstance(tool_error, BaseException):
-                        _raise_capacity_stop(tool_error)
-                    failures.append(
-                        FailureObservation(
-                            code="tool_error", node=node, run_id=event_run_id
-                        )
-                    )
-            elif event_type == "on_chat_model_end":
-                output = data.get("output")
-                metadata_value = getattr(output, "response_metadata", {})
-                response_metadata = (
-                    metadata_value if isinstance(metadata_value, dict) else {}
-                )
-                usage_metadata = getattr(output, "usage_metadata", {}) or {}
-                response_id = response_metadata.get("id")
-                wire_usage = (
-                    wire_usage_by_id.get(response_id)
-                    if isinstance(response_id, str)
-                    else None
-                )
-                if isinstance(wire_usage, dict):
-                    observed_wire_ids.add(response_id)
-                    response_metadata = {**response_metadata, "token_usage": wire_usage}
-                configured_adapter = metadata.get("ls_provider")
-                observed_adapter = response_metadata.get("model_provider")
-                normalized_untrusted = (
-                    name == "ChatOpenRouter"
-                    or "openrouter" in (configured_adapter, observed_adapter)
-                    or not (configured_adapter or name == "ChatOllama")
-                )
-                content = getattr(output, "content", "")
-                tool_calls = getattr(output, "tool_calls", []) or []
-                provider = ProviderObservation(
-                    # Multiple callbacks for one response share the wire identity.
-                    run_id=(
-                        f"wire-response:{response_id}"
-                        if isinstance(wire_usage, dict)
-                        else event_run_id
-                    ),
-                    node=node,
-                    configured_provider=str(metadata.get("ls_provider") or ""),
-                    configured_model=str(metadata.get("ls_model_name") or ""),
-                    status="success",
-                    **_provider_response_fields(
-                        response_metadata,
-                        usage_metadata,
-                        normalized_untrusted=normalized_untrusted,
-                        wire_captured=isinstance(wire_usage, dict),
-                    ),
-                    content_present=bool(str(content or "").strip()),
-                    tool_call_count=len(tool_calls),
-                    configured_output_token_limit=_int_or_none(
-                        metadata.get("ls_max_tokens")
-                        or metadata.get("max_tokens")
-                        or metadata.get("num_predict")
-                    ),
-                )
-                providers.append(provider)
-                if provider.stop_reason == "length":
-                    failures.append(
-                        FailureObservation(
-                            code=(
-                                "model_output_truncated"
-                                if not provider.content_present
-                                and not provider.tool_call_count
-                                else "model_output_length_limit"
-                            ),
-                            node=node,
+                elif event_type in {"on_tool_end", "on_tool_error"}:
+                    observation = tools_by_run_id.get(event_run_id)
+                    if observation is None:
+                        observation = ToolObservation(
                             run_id=event_run_id,
+                            name=name,
+                            node=node,
                         )
+                        tools_by_run_id[event_run_id] = observation
+                    observation.status = (
+                        "success" if event_type == "on_tool_end" else "error"
                     )
-            elif event_type == "on_chain_end" and name == "LangGraph":
-                output = data.get("output")
-                if isinstance(output, dict):
-                    final_state = output
-    except (EvaluationBudgetExceeded, EvaluationBudgetUnavailable) as exc:
-        if diagnostics_path is not None:
-            _write_live_exception(diagnostics_path, exc, turn_context)
-        raise
-    except Exception as exc:
-        if diagnostics_path is not None:
-            _write_live_exception(diagnostics_path, exc, turn_context)
-        _raise_capacity_stop(exc)
-        if diagnostics_path is not None:
-            raise RuntimeError(
-                f"controlled live execution stopped: {_diagnostic_text(exc)}"
-            ) from exc
-        trace_status = "error"
-        code = _live_error_code(exc)
-        failures.append(FailureObservation(code=code, node="workflow"))
-    finally:
-        wire_guard.__exit__(None, None, None)
-        retry_guard.__exit__(None, None, None)
-        reset_current_chat_turn(turn_token)
+                    output = _tool_evaluation_output(name, data.get("output"))
+                    observation.evidence_ids = sorted(_find_evidence_ids(output))
+                    observation.bounded_evidence = _bounded_evidence_from_tool_output(
+                        output,
+                        tool_name=name,
+                        arguments=observation.arguments,
+                    )
+                    if (
+                        name == "get_subgraphs_to_visualize"
+                        and event_type == "on_tool_end"
+                    ):
+                        raw_graph_output = output
+                    if event_type == "on_tool_error":
+                        tool_error = data.get("error")
+                        if isinstance(
+                            tool_error,
+                            (EvaluationBudgetExceeded, EvaluationBudgetUnavailable),
+                        ):
+                            raise tool_error
+                        if isinstance(tool_error, BaseException):
+                            _raise_capacity_stop(tool_error)
+                        failures.append(
+                            FailureObservation(
+                                code="tool_error", node=node, run_id=event_run_id
+                            )
+                        )
+                elif event_type == "on_chat_model_end":
+                    output = data.get("output")
+                    metadata_value = getattr(output, "response_metadata", {})
+                    response_metadata = (
+                        metadata_value if isinstance(metadata_value, dict) else {}
+                    )
+                    usage_metadata = getattr(output, "usage_metadata", {}) or {}
+                    response_id = response_metadata.get("id")
+                    wire_usage = (
+                        wire_usage_by_id.get(response_id)
+                        if isinstance(response_id, str)
+                        else None
+                    )
+                    if isinstance(wire_usage, dict):
+                        observed_wire_ids.add(response_id)
+                        response_metadata = {
+                            **response_metadata,
+                            "token_usage": wire_usage,
+                        }
+                    configured_adapter = metadata.get("ls_provider")
+                    observed_adapter = response_metadata.get("model_provider")
+                    normalized_untrusted = (
+                        name == "ChatOpenRouter"
+                        or "openrouter" in (configured_adapter, observed_adapter)
+                        or not (configured_adapter or name == "ChatOllama")
+                    )
+                    content = getattr(output, "content", "")
+                    tool_calls = getattr(output, "tool_calls", []) or []
+                    provider = ProviderObservation(
+                        # Multiple callbacks for one response share the wire identity.
+                        run_id=(
+                            f"wire-response:{response_id}"
+                            if isinstance(wire_usage, dict)
+                            else event_run_id
+                        ),
+                        node=node,
+                        configured_provider=str(metadata.get("ls_provider") or ""),
+                        configured_model=str(metadata.get("ls_model_name") or ""),
+                        status="success",
+                        **_provider_response_fields(
+                            response_metadata,
+                            usage_metadata,
+                            normalized_untrusted=normalized_untrusted,
+                            wire_captured=isinstance(wire_usage, dict),
+                        ),
+                        content_present=bool(str(content or "").strip()),
+                        tool_call_count=len(tool_calls),
+                        configured_output_token_limit=_int_or_none(
+                            metadata.get("ls_max_tokens")
+                            or metadata.get("max_tokens")
+                            or metadata.get("num_predict")
+                        ),
+                    )
+                    providers.append(provider)
+                    if provider.stop_reason == "length":
+                        failures.append(
+                            FailureObservation(
+                                code=(
+                                    "model_output_truncated"
+                                    if not provider.content_present
+                                    and not provider.tool_call_count
+                                    else "model_output_length_limit"
+                                ),
+                                node=node,
+                                run_id=event_run_id,
+                            )
+                        )
+                elif event_type == "on_chain_end" and name == "LangGraph":
+                    output = data.get("output")
+                    if isinstance(output, dict):
+                        final_state = output
+        except (EvaluationBudgetExceeded, EvaluationBudgetUnavailable) as exc:
+            if diagnostics_path is not None:
+                _write_live_exception(diagnostics_path, exc, turn_context)
+            raise
+        except Exception as exc:
+            if diagnostics_path is not None:
+                _write_live_exception(diagnostics_path, exc, turn_context)
+            _raise_capacity_stop(exc)
+            if diagnostics_path is not None:
+                raise RuntimeError(
+                    f"controlled live execution stopped: {_diagnostic_text(exc)}"
+                ) from exc
+            trace_status = "error"
+            code = _live_error_code(exc)
+            failures.append(FailureObservation(code=code, node="workflow"))
 
     # A JSON response may be rejected by SDK validation before a model-end
     # callback exists. Preserve its uniquely identified wire fields separately.
