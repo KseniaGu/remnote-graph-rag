@@ -2,6 +2,7 @@ import asyncio
 import contextvars
 import threading
 import uuid
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -132,6 +133,10 @@ class ChatTurnContext:
     output_tokens: int = 0
     total_tokens: int = 0
     agents: set[str] = field(default_factory=set)
+    observe_serving: bool = False
+    observed_token_attempts: Counter[str] = field(default_factory=Counter)
+    observed_tokens: Counter[str] = field(default_factory=Counter)
+    retrieval_fallback: str | None = None
 
 
 @dataclass
@@ -172,6 +177,13 @@ def set_current_chat_turn(context: ChatTurnContext | None) -> contextvars.Token:
 def reset_current_chat_turn(token: contextvars.Token) -> None:
     """Restores the context that preceded a turn binding."""
     _CURRENT_CHAT_TURN.reset(token)
+
+
+def observed_token_count(value: Any) -> int | None:
+    """Accept a provider token count only when the source supplies a valid integer."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
 
 
 def provider_status_code(exc: BaseException) -> int | None:
@@ -774,17 +786,6 @@ class ChatLimitService:
                 )
             finally:
                 await complete_on_cancel(asyncio.to_thread(self._release, admission))
-        logger.info(
-            "Chat turn completed",
-            turn_id=admission.context.turn_id,
-            status=status,
-            cache_hit=admission.context.cache_hit,
-            logical_llm_calls=admission.context.logical_llm_calls,
-            llm_provider_attempts=admission.context.llm_provider_attempts,
-            tavily_attempts=admission.context.tavily_attempts,
-            input_tokens=admission.context.input_tokens,
-            output_tokens=admission.context.output_tokens,
-        )
 
 
 @lru_cache(maxsize=1)

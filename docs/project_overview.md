@@ -225,6 +225,16 @@ agent invocations and outcome. The live renderer uses structured graph
 artifacts. Plotly remains available for offline exports and historical trace
 decoding.
 
+The Reflex backend lifespan starts metrics export when `CHAT_METRICS_ENABLED=true`
+and the optional `metrics` extra and an explicit `CHAT_METRICS_ENDPOINT` are
+available. It defaults to one cumulative OTLP/HTTP metrics export per minute.
+Server delivery and execution events can be correlated by opaque turn ID in
+structured logs. Sampled, sanitized LangSmith diagnostics require a separate
+`WP2_LANGSMITH_ENABLED=true` opt-in and valid settings, with a default 5% root
+sample rate when enabled. Both exporters default to off. The devcontainer's
+optional `monitoring` profile runs the local Prometheus receiver and Grafana.
+[Chat observability runbook](chat_observability.md)
+
 Anonymous browser identity and chat admission are deliberately separate from a
 conversation. Reflex stores an opaque UUID `visitor_id` in browser LocalStorage
 and a replaceable `session_id` in session storage. Clearing a conversation

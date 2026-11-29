@@ -31,6 +31,7 @@ from backend.utils.chat_limits import (
     provider_status_code,
     truncate_text,
 )
+from backend.utils.chat_observations import ProviderAttempt
 from backend.utils.helpers import get_logger
 from backend.workflows.agents.retrieval_access import RetrievalStoreAccess
 from backend.workflows.agents.retrieval_evidence import (
@@ -325,9 +326,7 @@ def search_knowledge_base(
                 try:
                     nodes = reranker.postprocess_nodes(nodes, query_str=query)
                 except Exception:
-                    logger.error(
-                        "Rerank failed, using top 10 raw results.", exc_info=True
-                    )
+                    logger.error("Rerank failed, using top 10 raw results.")
                     nodes = nodes[:10]
             else:
                 nodes = nodes[:10]
@@ -400,19 +399,29 @@ def deep_web_research(
         """
         topic = topic.strip()
         context = get_current_chat_turn()
-        limits.begin_tavily_search(context)
+        observation = ProviderAttempt(context, "tool", "tavily", "researcher")
+        try:
+            limits.begin_tavily_search(context)
+        except Exception:
+            observation.rejected()
+            raise
         attempt_number = 0
         while True:
             attempt_number += 1
-            await limits.reserve_tavily_attempt(context)
             try:
-                response = await asyncio.to_thread(
-                    search_engine.search,
-                    query=topic,
-                    search_depth="advanced",
-                    max_results=chat_settings.tavily_max_results,
-                    timeout=chat_settings.tavily_timeout_seconds,
-                )
+                await limits.reserve_tavily_attempt(context)
+            except Exception:
+                observation.rejected()
+                raise
+            try:
+                with observation.dispatch(attempt_number):
+                    response = await asyncio.to_thread(
+                        search_engine.search,
+                        query=topic,
+                        search_depth="advanced",
+                        max_results=chat_settings.tavily_max_results,
+                        timeout=chat_settings.tavily_timeout_seconds,
+                    )
                 break
             except UserFacingChatError:
                 raise

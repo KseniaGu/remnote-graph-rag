@@ -1,6 +1,13 @@
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def disable_serving_telemetry(monkeypatch):
+    """Keep developer opt-ins out of ordinary test runs."""
+    monkeypatch.setenv("WP2_LANGSMITH_ENABLED", "false")
+    monkeypatch.setenv("CHAT_METRICS_ENABLED", "false")
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--run-local-assets",

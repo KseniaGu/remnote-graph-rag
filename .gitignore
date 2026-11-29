@@ -39,6 +39,7 @@ docs/*
 !docs/optimized_pipeline_runbook.md
 !docs/runtime_evaluation.md
 !docs/full_evaluation_report_runbook.md
+!docs/chat_observability.md
 models/
 exports/
 .reports/

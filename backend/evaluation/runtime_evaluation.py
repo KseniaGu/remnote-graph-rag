@@ -29,6 +29,9 @@ from backend.utils.chat_limits import (
     EvaluationBudgetUnavailable,
     current_evaluation_budget,
 )
+from backend.utils.chat_limits import (
+    observed_token_count as _observed_token_count,
+)
 from backend.workflows.presentation import GraphPayload, GraphToolResult
 
 SCHEMA_VERSION = "runtime-evaluation"
@@ -371,12 +374,6 @@ class RuntimeUsage(StrictModel):
     @classmethod
     def normalize_usage_value(cls, value: Any) -> int | None:
         return _observed_token_count(value)
-
-
-def _observed_token_count(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return None
-    return value
 
 
 def _aggregate_event_usage(

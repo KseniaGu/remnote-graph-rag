@@ -82,8 +82,8 @@ class QuickActionAnswerCache:
             doc = self._get_collection().find_one(
                 {"_id": key, "schema_version": CACHE_SCHEMA_VERSION}
             )
-        except Exception as e:
-            logger.warning(f"Quick-action cache read failed: {e}")
+        except Exception:
+            logger.warning("Quick-action cache read failed")
             return None
 
         if not doc or doc.get("schema_version") != CACHE_SCHEMA_VERSION:
@@ -132,8 +132,8 @@ class QuickActionAnswerCache:
 
         try:
             self._get_collection().replace_one({"_id": key}, doc, upsert=True)
-        except Exception as e:
-            logger.warning(f"Quick-action cache write failed: {e}")
+        except Exception:
+            logger.warning("Quick-action cache write failed")
             return False
         return True
 

@@ -59,6 +59,11 @@ uv run reflex run
 
 The frontend is typically available at `http://localhost:3000`, with the backend at `http://localhost:8000`.
 
+Chat metrics and sampled LangSmith diagnostics are off by default. The optional
+devcontainer `monitoring` profile provides local Prometheus and Grafana on
+`http://127.0.0.1:3002`. See the [chat observability runbook](docs/chat_observability.md)
+for setup, the dashboard and alert, and a synthetic smoke test.
+
 **Optional — run offline regression checks:**
 
 ```bash

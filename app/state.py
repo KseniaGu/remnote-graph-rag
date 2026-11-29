@@ -2,7 +2,7 @@ import asyncio
 import re
 import uuid
 from collections.abc import Callable
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from threading import Event
@@ -30,6 +30,7 @@ from backend.utils.chat_limits import (
     WorkflowTimeoutExceeded,
     get_chat_limit_service,
 )
+from backend.utils.chat_observations import SubmitObservation, observe_admission
 from backend.utils.helpers import logger
 from backend.utils.session_memory import get_session_memory_store
 from backend.workflows.learner_reflex import get_workflow, resolve_response_evidence
@@ -925,7 +926,7 @@ class AppState(rx.State):
         self.error_message = ""
 
     async def _stream_cached_response(
-        self, request: _ActiveRequest, response: Message
+        self, request: _ActiveRequest, response: Message, observation: SubmitObservation
     ) -> None:
         """Streams a remapped cached response through the live token UI."""
         for chunk in _cached_response_chunks(response.content):
@@ -935,6 +936,8 @@ class AppState(rx.State):
                 self.streaming_response_id = response.response_id or ""
                 self.streaming_agent = response.agent
                 self.streaming_content += chunk
+                if chunk.strip() and response.agent != "system":
+                    observation.useful(monotonic())
             await asyncio.sleep(CACHED_TOKENS_REPLAY_LATENCY)
 
         response = await asyncio.to_thread(_with_note_previews, response)
@@ -942,6 +945,8 @@ class AppState(rx.State):
             if self._owns_request(request):
                 self._reset_stream()
                 self.messages = [*self.messages, response]
+                if response.content.strip() and response.agent != "system":
+                    observation.useful(monotonic(), answer=True)
 
     def _bind_session(self) -> bool:
         canonical_session_id = _canonical_visitor_id(self.session_id)
@@ -967,6 +972,9 @@ class AppState(rx.State):
         admission: ChatAdmission | None = None
         execution: TurnExecution | None = None
         execution_started_at = monotonic()
+        observation = SubmitObservation(
+            execution_started_at, submitted=bool(user_message and user_message.strip())
+        )
         outcome: TurnOutcome = "incomplete"
         status = "workflow_incomplete"
         limit_service = None
@@ -974,18 +982,22 @@ class AppState(rx.State):
             async with self:
                 if user_message is None:
                     user_message = self.current_input.strip()
+                    observation.submitted = bool(user_message)
                 if not user_message:
                     return
                 self._bind_session()
                 if self.is_processing:
+                    observation.finish("rejected", "visitor_active_turn", monotonic())
                     return
                 session_id = self.session_id
                 if session_id in _active_requests:
                     self.error_message = VisitorActiveTurnExceeded.user_message
+                    observation.finish("rejected", "visitor_active_turn", monotonic())
                     return
                 self.current_input = ""
                 if len(user_message) > CHAT_MESSAGE_MAX_CHARS:
                     self.error_message = ERROR_MESSAGE_TOO_LONG
+                    observation.finish("rejected", "message_too_long", monotonic())
                     return
                 task = asyncio.current_task()
                 assert task is not None
@@ -1003,6 +1015,7 @@ class AppState(rx.State):
                 available, snapshot = await self._load_session_snapshot(session_id)
             async with self:
                 if not self._owns_request(request):
+                    observation.finish("cancelled", "cancelled", monotonic())
                     return
                 if needs_hydration and available:
                     self._restore_snapshot(session_id, snapshot)
@@ -1031,13 +1044,17 @@ class AppState(rx.State):
                     )
             async with self:
                 if not self._owns_request(request):
+                    observation.finish("cancelled", "cancelled", monotonic())
                     return
             admit = (
                 limit_service.admit_cached_turn
                 if cached
                 else limit_service.admit_expensive_turn
             )
-            admission = await admit(visitor_id, session_id)
+            with observe_admission(monotonic):
+                admission = await admit(visitor_id, session_id)
+            observation.context = admission.context
+            admission.context.observe_serving = observation.submitted
             turn = TurnIdentity(
                 session_id=session_id, turn_id=admission.context.turn_id
             )
@@ -1046,6 +1063,7 @@ class AppState(rx.State):
             async with self:
                 if not self._owns_request(request):
                     status = "cancelled"
+                    observation.finish("cancelled", "cancelled", monotonic())
                     return
                 timestamp = datetime.now().strftime("%H:%M")
                 self.error_message = ""
@@ -1074,13 +1092,20 @@ class AppState(rx.State):
                 replay = cached.replay(turn, timestamp)
                 async with self:
                     if not self._owns_request(request):
+                        observation.finish("cancelled", "cancelled", monotonic())
                         return
                     self.agent_history = replay.agent_history
                     self._append_maps(replay.artifacts)
+                    if replay.artifacts:
+                        observation.useful(monotonic(), graph=True)
                 for response in replay.responses:
-                    await self._stream_cached_response(request, response)
+                    await self._stream_cached_response(request, response, observation)
                 outcome = "answer" if replay.responses else "graph"
                 status = "success"
+                telemetry_outcome = (
+                    "cancelled" if request.invalidated.is_set() else outcome
+                )
+                observation.finish(telemetry_outcome, status, monotonic())
                 return
 
             try:
@@ -1096,6 +1121,7 @@ class AppState(rx.State):
                 session_summary = ""
             async with self:
                 if not self._owns_request(request):
+                    observation.finish("cancelled", "cancelled", monotonic())
                     return
             execution_started_at = monotonic()
             events = get_workflow().stream_with_tokens(
@@ -1115,6 +1141,7 @@ class AppState(rx.State):
                 user_message,
                 artifacts,
                 limit_service.settings.workflow_timeout_seconds,
+                observation,
             )
             await self._resolve_turn_note_previews(request, turn.turn_id)
             if policy and outcome in ("answer", "graph"):
@@ -1128,20 +1155,22 @@ class AppState(rx.State):
         except TimeoutError:
             status = WorkflowTimeoutExceeded.reason
             outcome = "interrupted"
+            observation.finish(outcome, status, monotonic())
             await self._set_request_error(request, WorkflowTimeoutExceeded.user_message)
         except UserFacingChatError as exc:
             status, outcome = exc.reason, "error"
+            observation.finish(outcome, status, monotonic())
             await self._set_request_error(request, exc.user_message)
-            if admission is None:
-                logger.info("Chat turn rejected", reason=exc.reason)
-        except Exception as exc:
+        except Exception:
             status, outcome = "workflow_error", "error"
-            logger.error(
-                "Chat request processing failed", error_type=type(exc).__name__
-            )
+            observation.finish(outcome, status, monotonic())
+            logger.error("Chat request processing failed", reason=status)
             if request:
                 await self._set_request_error(request, ERROR_WORKFLOW_FAILED)
         finally:
+            # A failed terminal observation must never interrupt turn cleanup.
+            with suppress(Exception):
+                observation.finish(outcome, status, monotonic())
             if request is not None:
                 try:
                     if execution is not None:
@@ -1249,18 +1278,24 @@ class AppState(rx.State):
         user_message: str,
         artifacts: list[GraphArtifact],
         timeout_seconds: float,
+        observation: SubmitObservation,
     ) -> tuple[TurnOutcome, str]:
         identity = {
             "session_id": request.session_id,
             "turn_id": admission.context.turn_id,
         }
+
+        def terminal(outcome: TurnOutcome, reason: str) -> tuple[TurnOutcome, str]:
+            observation.finish(outcome, reason, monotonic())
+            return outcome, reason
+
         pending: dict[str, tuple[str, str]] = {}
         finalized: set[str] = set()
         async with _events_with_timeout(events, timeout_seconds) as stream:
             async for event in stream:
                 async with self:
                     if not self._owns_request(request):
-                        return "cancelled", "cancelled"
+                        return terminal("cancelled", "cancelled")
                     if event.type in (
                         WorkflowEventType.AGENT_START,
                         WorkflowEventType.AGENT_END,
@@ -1309,6 +1344,11 @@ class AppState(rx.State):
                             self.streaming_response_id = response_id
                             self.streaming_agent = event.data["agent"]
                             self.streaming_content = content
+                            if (
+                                event.data["chunk"].strip()
+                                and event.data["agent"] != "system"
+                            ):
+                                observation.useful(monotonic())
 
                     elif event.type == WorkflowEventType.VISUALIZATION:
                         retained_ids = {
@@ -1337,6 +1377,8 @@ class AppState(rx.State):
                             )
                         artifacts.extend(new_artifacts)
                         self._append_maps(new_artifacts)
+                        if new_artifacts:
+                            observation.useful(monotonic(), graph=True)
 
                     elif event.type == WorkflowEventType.RESPONSE:
                         response_id = event.data.get("response_id") or str(uuid.uuid4())
@@ -1358,13 +1400,16 @@ class AppState(rx.State):
                             dom_id=f"message-{uuid.uuid4().hex}",
                         )
                         self.messages = [*self.messages, response]
+                        if response.content.strip() and response.agent != "system":
+                            observation.useful(monotonic(), answer=True)
 
                     elif event.type == WorkflowEventType.ERROR:
                         self.error_message = event.data.get(
                             "message", ERROR_WORKFLOW_FAILED
                         )
-                        return event.data.get("outcome", "error"), event.data.get(
-                            "reason", "workflow_error"
+                        return terminal(
+                            event.data.get("outcome", "error"),
+                            event.data.get("reason", "workflow_error"),
                         )
 
                     elif event.type == WorkflowEventType.COMPLETE:
@@ -1373,14 +1418,14 @@ class AppState(rx.State):
                             self.error_message = (
                                 "The knowledge map could not be displayed."
                             )
-                            return "error", "workflow_error"
-                        return (
+                            return terminal("error", "workflow_error")
+                        return terminal(
                             outcome,
                             "workflow_error" if outcome == "error" else "success",
                         )
 
         await self._set_request_error(request, ERROR_WORKFLOW_FAILED)
-        return "incomplete", "workflow_incomplete"
+        return terminal("incomplete", "workflow_incomplete")
 
     async def _cache_completed_turn(
         self,

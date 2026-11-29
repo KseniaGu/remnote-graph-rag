@@ -10,7 +10,6 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.mongodb import MongoDBSaver
 from langgraph.graph import END, START, StateGraph
-from langsmith import traceable
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from pydantic import ValidationError
 from pymongo import MongoClient
@@ -45,7 +44,10 @@ from backend.utils.chat_limits import (
     is_transient_provider_error,
     provider_status_code,
 )
-from backend.utils.helpers import add_trace_metadata, get_logger
+from backend.utils.chat_metrics import metrics
+from backend.utils.chat_observations import ProviderAttempt
+from backend.utils.chat_tracing import TOOLS
+from backend.utils.helpers import get_logger
 from backend.utils.prompt_engine import PromptEngine
 from backend.utils.session_memory import compress_text
 from backend.workflows.agents.analyst_retrieval import AnalystRetrievalPipeline
@@ -372,9 +374,9 @@ class LearnerWorkflow:
             saver = MongoDBSaver(client, db_name=mongo_cfg.db_name)
             logger.info("LangGraph MongoDB checkpointer initialized")
             return saver
-        except Exception as e:
+        except Exception:
             logger.warning(
-                f"MongoDB checkpointer unavailable, falling back to MemorySaver: {e}"
+                "MongoDB checkpointer unavailable, falling back to MemorySaver"
             )
         return MemorySaver()
 
@@ -391,7 +393,6 @@ class LearnerWorkflow:
         return state.next_step
 
     @staticmethod
-    @traceable(run_type="chain", name="format_conversation_history")
     def format_conversation_history(
         messages: list, max_message_chars: int = 1200
     ) -> str:
@@ -425,7 +426,6 @@ class LearnerWorkflow:
             f"{conversation_history}"
         )
 
-    @traceable(run_type="chain", name="create_messages_to_pass")
     def create_messages_to_pass(
         self,
         role_type: ModelRoleType,
@@ -500,25 +500,34 @@ class LearnerWorkflow:
 
         context = get_current_chat_turn()
         provider = getattr(provider_settings, "provider", "ollama")
-        self.chat_limit_service.begin_llm_call(context, role_type.name)
+        observation = ProviderAttempt(context, "model", provider, role_type.name)
+        try:
+            self.chat_limit_service.begin_llm_call(context, role_type.name)
+        except Exception:
+            observation.rejected()
+            raise
         attempt_number = 0
         while True:
             attempt_number += 1
-            await self.chat_limit_service.reserve_llm_attempt(
-                context,
-                provider,
-                role_type.name,
-            )
             try:
-                response = await model.ainvoke(
-                    messages_to_pass, config={"run_name": run_name}
+                await self.chat_limit_service.reserve_llm_attempt(
+                    context, provider, role_type.name
                 )
+            except Exception:
+                observation.rejected()
+                raise
+            try:
+                with observation.dispatch(attempt_number):
+                    response = await model.ainvoke(
+                        messages_to_pass, config={"run_name": run_name}
+                    )
                 usage_response = (
                     response.get("raw")
                     if role_type == ModelRoleType.orchestrator
                     and isinstance(response, dict)
                     else response
                 )
+                observation.observe_model_response(usage_response)
                 self.chat_limit_service.record_model_usage(context, usage_response)
                 if role_type == ModelRoleType.orchestrator:
                     return self._normalize_routing_decision(
@@ -539,14 +548,12 @@ class LearnerWorkflow:
                     logger.warning(
                         "Retrying transient chat-model failure",
                         role=role_type.name,
-                        error_type=type(exc).__name__,
+                        error_type=self._classify_error(exc),
                     )
                     await asyncio.sleep(1.0 + random.uniform(0.0, 0.25))
                     continue
 
                 err_type = self._classify_error(exc)
-                add_trace_metadata("error_type", err_type)
-                add_trace_metadata("error_role", role_type.name)
                 logger.error(
                     "Chat-model invocation failed",
                     role=role_type.name,
@@ -573,7 +580,7 @@ class LearnerWorkflow:
             return "timeout"
         if "connection" in msg.lower() or name in ("ConnectError", "ConnectionError"):
             return "connection_error"
-        return f"unexpected:{name}"
+        return "unexpected"
 
     @staticmethod
     def _user_facing_model_error(
@@ -593,7 +600,6 @@ class LearnerWorkflow:
             return AIRequestRejected()
         return AIServiceUnavailable()
 
-    @traceable(run_type="chain", name="call_tools")
     async def call_tools(self, response: Any) -> dict[str, Any]:
         """Executes at most the first recognized tool call."""
         tool_calls = list(getattr(response, "tool_calls", []) or [])
@@ -609,8 +615,9 @@ class LearnerWorkflow:
 
         tool_call = recognized[0]
         tool_name = tool_call["name"]
+        safe_tool_name = tool_name if tool_name in TOOLS else "other"
         try:
-            logger.info("Executing tool", tool_name=tool_name)
+            logger.info("Executing tool", tool_name=safe_tool_name)
             selected_tool = self.tools[tool_name]
             tool_input = tool_call.get("args", {})
             if (
@@ -629,8 +636,8 @@ class LearnerWorkflow:
         except Exception as exc:
             logger.error(
                 "Workflow tool failed",
-                tool_name=tool_name,
-                error_type=type(exc).__name__,
+                tool_name=safe_tool_name,
+                error_type=self._classify_error(exc),
             )
             return {}
         return {tool_name: result} if result is not None else {}
@@ -705,10 +712,17 @@ class LearnerWorkflow:
             Dictionary with next_step routing decision.
         """
         ctx = state.context or ""
-        add_trace_metadata("context", ctx)
 
         deterministic = self._deterministic_route(state)
         if deterministic is not None:
+            turn = get_current_chat_turn()
+            if (
+                turn
+                and turn.observe_serving
+                and state.retriever_empty
+                and deterministic == ModelRoleType.researcher.name
+            ):
+                metrics.add("chat_fallbacks", cause=turn.retrieval_fallback or "other")
             logger.info(f"[ORCHESTRATOR] Routing to: {deterministic} (deterministic)")
             return {"next_step": deterministic}
 
@@ -731,13 +745,14 @@ class LearnerWorkflow:
                     "[ORCHESTRATOR] No graph data for visualizer. Routing to retriever."
                 )
                 next_step = ModelRoleType.retriever.name
+                turn = get_current_chat_turn()
+                if turn and turn.observe_serving:
+                    metrics.add("chat_fallbacks", cause="missing_graph_data")
 
-            add_trace_metadata("request_scope", request_scope)
             logger.info(
                 "[ORCHESTRATOR] Routing decision",
                 next_step=next_step,
                 request_scope=request_scope,
-                reasoning=response.reasoning,
             )
             return {
                 "next_step": next_step,
@@ -827,7 +842,6 @@ class LearnerWorkflow:
             Dictionary with updated context containing tool results.
         """
         model_name = ModelRoleType.retriever.name.upper()
-        add_trace_metadata("context", state.context or "")
         messages_to_pass = self.create_messages_to_pass(
             ModelRoleType.retriever, state, ("input_text", "conversation_history")
         )
@@ -865,12 +879,20 @@ class LearnerWorkflow:
             tool_results = {}
             retrieval_status = "no_results"
 
-        add_trace_metadata("retrieval_status", retrieval_status)
         logger.info(
             f"[{model_name}] Retrieval assessed",
             retrieval_status=retrieval_status,
         )
         if retrieval_status != "adequate":
+            turn = get_current_chat_turn()
+            if turn and turn.observe_serving:
+                selected = any(
+                    call.get("name") in TOOLS
+                    for call in (response.tool_calls if response else ())
+                )
+                turn.retrieval_fallback = (
+                    retrieval_status if selected else "invalid_selection"
+                )
             return {
                 "context": "",
                 "context_evidence": None,
@@ -938,7 +960,6 @@ class LearnerWorkflow:
             Dictionary with updated context containing formatted research findings.
         """
         model_name = ModelRoleType.researcher.name.upper()
-        add_trace_metadata("context", state.context or "")
         messages_to_pass = self.create_messages_to_pass(
             ModelRoleType.researcher,
             state,
@@ -983,7 +1004,6 @@ class LearnerWorkflow:
                         f"[{model_name}] Research status: {research_result.status}, "
                         f"confidence: {research_result.confidence_level}"
                     )
-                    add_trace_metadata("research_status", research_result.status)
 
                     if (
                         research_result.status == "no_relevant_info"
@@ -1071,7 +1091,6 @@ class LearnerWorkflow:
             Dictionary with analyst's response message.
         """
         model_name = ModelRoleType.analyst.name.upper()
-        add_trace_metadata("context", state.context or "")
         messages_to_pass = self.create_messages_to_pass(
             ModelRoleType.analyst, state, ("input_text", "context")
         )
@@ -1123,7 +1142,6 @@ class LearnerWorkflow:
             Dictionary with mentor's response message.
         """
         model_name = ModelRoleType.mentor.name.upper()
-        add_trace_metadata("context", state.context or "")
         messages_to_pass = self.create_messages_to_pass(
             ModelRoleType.mentor, state, ("conversation_history", "context")
         )
@@ -1143,7 +1161,6 @@ class LearnerWorkflow:
 
     async def visualizer_node(self, state: State) -> dict[str, Any]:
         """Append the validated graph and its full retrieval queries."""
-        add_trace_metadata("context", state.context or "")
         try:
             raw = json.loads(state.context)["get_subgraphs_to_visualize"]
             result = GraphToolResult.model_validate(raw)

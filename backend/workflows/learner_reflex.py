@@ -1,8 +1,10 @@
+import asyncio
 import threading
 import uuid
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import aclosing
 from dataclasses import dataclass
+from functools import wraps
 from time import monotonic
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
@@ -21,7 +23,6 @@ from backend.configs.messages import (
     FALLBACK_VISUALIZATION_FAILED,
 )
 from backend.configs.models import get_model_settings
-from backend.configs.observability import LangSmithSettings
 from backend.configs.paths import PathSettings
 from backend.configs.search import KnowledgeGraphSearchSettings, TavilySettings
 from backend.configs.storage import StorageSettings
@@ -35,6 +36,13 @@ from backend.utils.chat_limits import (
     reset_current_chat_turn,
     set_current_chat_turn,
 )
+from backend.utils.chat_observations import record_stage, safe_reason
+from backend.utils.chat_tracing import (
+    AGENTS,
+    TOOLS,
+    TraceCapture,
+    without_automatic_tracing,
+)
 from backend.utils.helpers import logger
 from backend.workflows.agents.retrieval_evidence import resolve_note_chunks
 from backend.workflows.learner import LearnerWorkflow
@@ -45,14 +53,6 @@ from backend.workflows.presentation import (
     TurnOutcome,
 )
 
-AGENT_NODES = {
-    "orchestrator",
-    "retriever",
-    "researcher",
-    "analyst",
-    "mentor",
-    "visualizer",
-}
 STREAMING_NODES = {"analyst", "mentor"}
 
 
@@ -68,6 +68,17 @@ class WorkflowEvent:
 class _StreamedResponse:
     response_id: str
     message_id: str | None = None
+
+
+def _private_stream(method):
+    @wraps(method)
+    async def stream(*args, **kwargs):
+        with without_automatic_tracing():
+            async with aclosing(method(*args, **kwargs)) as events:
+                async for event in events:
+                    yield event
+
+    return stream
 
 
 def _stage_event(kind: WorkflowEventType, stage: ExecutionStage) -> WorkflowEvent:
@@ -123,7 +134,6 @@ class ReflexLearnerWorkflow:
             if self._graph is not None:
                 return
             try:
-                LangSmithSettings().configure()
                 tavily_settings = TavilySettings()
                 models_settings = get_model_settings()
                 path_settings = PathSettings()
@@ -141,10 +151,7 @@ class ReflexLearnerWorkflow:
                 logger.info("ReflexLearnerWorkflow initialized successfully")
 
             except Exception as exc:
-                logger.exception(
-                    "Failed to initialize ReflexLearnerWorkflow",
-                    error_type=type(exc).__name__,
-                )
+                logger.error("Workflow initialization failed")
                 raise WorkflowInitializationUnavailable() from exc
 
     @staticmethod
@@ -192,6 +199,7 @@ class ReflexLearnerWorkflow:
                 logger.warning("Invalid response evidence")
         return WorkflowEvent(type=WorkflowEventType.RESPONSE, data=data)
 
+    @_private_stream
     async def process_message(
         self,
         user_message: str,
@@ -286,25 +294,26 @@ class ReflexLearnerWorkflow:
                 )
 
         except UserFacingChatError as exc:
-            logger.warning("Workflow stopped", reason=exc.reason)
+            logger.warning("Workflow stopped", reason=safe_reason(exc.reason))
             yield WorkflowEvent(
                 type=WorkflowEventType.ERROR,
                 data={"message": exc.user_message, "reason": exc.reason},
             )
 
-        except GraphRecursionError as e:
-            logger.error(f"Workflow exceeded recursion limit: {e}")
+        except GraphRecursionError:
+            logger.warning("Workflow exceeded recursion limit")
             yield WorkflowEvent(
                 type=WorkflowEventType.ERROR, data={"message": ERROR_RECURSION_LIMIT}
             )
 
-        except Exception as exc:
-            logger.error("Workflow error", error_type=type(exc).__name__)
+        except Exception:
+            logger.error("Workflow error", reason="workflow_error")
             yield WorkflowEvent(
                 type=WorkflowEventType.ERROR,
                 data={"message": ERROR_WORKFLOW_FAILED},
             )
 
+    @_private_stream
     async def stream_with_status(
         self,
         user_message: str,
@@ -402,25 +411,26 @@ class ReflexLearnerWorkflow:
             )
 
         except UserFacingChatError as exc:
-            logger.warning("Workflow stream stopped", reason=exc.reason)
+            logger.warning("Workflow stream stopped", reason=safe_reason(exc.reason))
             yield WorkflowEvent(
                 type=WorkflowEventType.ERROR,
                 data={"message": exc.user_message, "reason": exc.reason},
             )
 
-        except GraphRecursionError as e:
-            logger.error(f"Workflow exceeded recursion limit: {e}")
+        except GraphRecursionError:
+            logger.warning("Workflow exceeded recursion limit")
             yield WorkflowEvent(
                 type=WorkflowEventType.ERROR, data={"message": ERROR_RECURSION_LIMIT}
             )
 
-        except Exception as exc:
-            logger.error("Workflow stream error", error_type=type(exc).__name__)
+        except Exception:
+            logger.error("Workflow stream error", reason="workflow_error")
             yield WorkflowEvent(
                 type=WorkflowEventType.ERROR,
                 data={"message": ERROR_WORKFLOW_FAILED},
             )
 
+    @_private_stream
     async def stream_with_tokens(
         self,
         user_message: str,
@@ -468,14 +478,29 @@ class ReflexLearnerWorkflow:
         incomplete = False
         failed = False
         node_failed = False
+        observed = turn_context is not None and turn_context.observe_serving
+        trace = TraceCapture.sample(turn_context.turn_id) if observed else None
+        active_tools: dict[str, tuple[str, float]] = {}
+        seen_tools: set[str] = set()
+        unfinished: list[WorkflowEvent] = []
 
         def close_stage(stage: ExecutionStage, outcome: StageOutcome) -> WorkflowEvent:
-            return _stage_event(
-                WorkflowEventType.AGENT_END,
-                stage.model_copy(
-                    update={"end_offset": monotonic() - started_at, "outcome": outcome}
-                ),
+            closed = stage.model_copy(
+                update={"end_offset": monotonic() - started_at, "outcome": outcome}
             )
+            if observed:
+                record_stage(
+                    turn_context, "agent", stage.agent, outcome, closed.duration_seconds
+                )
+            if trace:
+                trace.close(stage.invocation_id, outcome)
+            return _stage_event(WorkflowEventType.AGENT_END, closed)
+
+        def close_tool(run_id: str, outcome: StageOutcome) -> None:
+            stage, started = active_tools.pop(run_id)
+            record_stage(turn_context, "tool", stage, outcome, monotonic() - started)
+            if trace:
+                trace.close(run_id, outcome)
 
         def responses(
             output: dict,
@@ -524,6 +549,7 @@ class ReflexLearnerWorkflow:
         error = None
         terminal_outcome: TurnOutcome = "error"
         stage_outcome: StageOutcome = "failed"
+        decision_made = False
         turn_token = set_current_chat_turn(turn_context)
         try:
             self._ensure_initialized()
@@ -572,7 +598,7 @@ class ReflexLearnerWorkflow:
                     if (
                         isinstance(name, str)
                         and root_id is not None
-                        and name in AGENT_NODES
+                        and name in AGENTS
                         and name == node
                         and parents == [root_id]
                     ):
@@ -586,6 +612,8 @@ class ReflexLearnerWorkflow:
                             )
                             seen_runs.add(run_id)
                             active[run_id] = stage
+                            if trace:
+                                trace.start(run_id, "agent", name)
                             yield _stage_event(WorkflowEventType.AGENT_START, stage)
                         elif (
                             event_type in ("on_chain_end", "on_chain_error")
@@ -614,6 +642,54 @@ class ReflexLearnerWorkflow:
                             for result in final_responses:
                                 yield result
                         continue
+                    if (
+                        observed
+                        and event_type == "on_tool_start"
+                        and run_id not in seen_tools
+                    ):
+                        if any(
+                            isinstance(parent, str) and parent in seen_runs
+                            for parent in parents
+                        ):
+                            tool = (
+                                name
+                                if isinstance(name, str) and name in TOOLS
+                                else "other"
+                            )
+                            active_tools[run_id] = (tool, monotonic())
+                            seen_tools.add(run_id)
+                            if trace:
+                                trace.start(
+                                    run_id,
+                                    "tool",
+                                    tool,
+                                    [p for p in parents if isinstance(p, str)],
+                                )
+                    elif (
+                        event_type in ("on_tool_end", "on_tool_error")
+                        and run_id in active_tools
+                    ):
+                        close_tool(
+                            run_id,
+                            "completed" if event_type == "on_tool_end" else "failed",
+                        )
+                    if trace and event_type == "on_chat_model_start":
+                        trace.start(
+                            run_id,
+                            "model",
+                            "chat_model",
+                            [p for p in parents if isinstance(p, str)],
+                        )
+                    elif trace and event_type in (
+                        "on_chat_model_end",
+                        "on_chat_model_error",
+                    ):
+                        trace.close(
+                            run_id,
+                            "completed"
+                            if event_type == "on_chat_model_end"
+                            else "failed",
+                        )
                     if event_type not in ("on_chat_model_stream", "on_chat_model_end"):
                         continue
                     if not isinstance(node, str) or node not in STREAMING_NODES:
@@ -682,6 +758,9 @@ class ReflexLearnerWorkflow:
                     yield self._response_event(
                         self._get_fallback_message(final_state), "system"
                     )
+                terminal_outcome = outcome
+                stage_outcome = "incomplete"
+                decision_made = True
                 yield WorkflowEvent(
                     WorkflowEventType.COMPLETE,
                     {
@@ -691,23 +770,38 @@ class ReflexLearnerWorkflow:
                 )
                 return
 
+        except (asyncio.CancelledError, GeneratorExit):
+            if not decision_made:
+                terminal_outcome = stage_outcome = "cancelled"
+            raise
         except UserFacingChatError as exc:
-            logger.warning("Workflow token stream stopped", reason=exc.reason)
+            logger.warning(
+                "Workflow token stream stopped", reason=safe_reason(exc.reason)
+            )
             error = {"message": exc.user_message, "reason": exc.reason}
         except GraphInterrupt:
             terminal_outcome = stage_outcome = "interrupted"
         except GraphRecursionError:
             logger.warning("Workflow exceeded recursion limit")
             error = {"message": ERROR_RECURSION_LIMIT, "reason": "recursion_limit"}
-        except Exception as exc:
-            logger.error("Workflow token stream error", error_type=type(exc).__name__)
+        except Exception:
+            logger.error("Workflow token stream error", reason="workflow_error")
         finally:
-            reset_current_chat_turn(turn_token)
+            try:
+                if stage_outcome == "failed" and (len(active) > 1 or node_failed):
+                    stage_outcome = "incomplete"
+                for run_id in list(active_tools):
+                    close_tool(run_id, stage_outcome)
+                unfinished = [
+                    close_stage(stage, stage_outcome) for stage in active.values()
+                ]
+                if trace:
+                    trace.finish(terminal_outcome, stage_outcome)
+            finally:
+                reset_current_chat_turn(turn_token)
 
-        if stage_outcome == "failed" and (len(active) > 1 or node_failed):
-            stage_outcome = "incomplete"
-        for stage in active.values():
-            yield close_stage(stage, stage_outcome)
+        for event in unfinished:
+            yield event
         yield WorkflowEvent(
             WorkflowEventType.ERROR,
             {

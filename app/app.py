@@ -8,6 +8,8 @@ from app.strings import APP_PAGE_TITLE
 from app.styles import GLOBAL_STYLES
 from app.ui.knowledge_graph import GRAPH_STYLESHEET
 from backend.configs.constants import FAVICON_URL
+from backend.utils.chat_metrics import chat_metrics_lifespan
+from backend.utils.chat_tracing import disable_legacy_tracing
 
 
 def index() -> rx.Component:
@@ -51,6 +53,8 @@ app = rx.App(
 )
 
 app.add_page(index, title=APP_PAGE_TITLE, on_load=AppState.initialize_session)
+app.register_lifespan_task(disable_legacy_tracing)
+app.register_lifespan_task(chat_metrics_lifespan)
 
 
 # Register health probe endpoint on Reflex's internal API instance

@@ -122,7 +122,7 @@ class RetrievalStoreAccess:
                 )
                 raise
 
-            logger.warning(fallback_message, exc_info=True)
+            logger.warning(fallback_message)
             self.health_report.record(
                 "vector_filter_fallback",
                 fallback_message,
@@ -173,7 +173,7 @@ class RetrievalStoreAccess:
                 )
             )
         except Exception:
-            logger.warning(fallback_message, exc_info=True)
+            logger.warning(fallback_message)
             self.health_report.record(
                 "graph_relation_map_fallback",
                 fallback_message,
@@ -208,9 +208,7 @@ class RetrievalStoreAccess:
                 self.graph_store.get_triplets(ids=ids, relation_names=relation_names)
             )
         except Exception:
-            logger.warning(
-                f"{component.capitalize()} graph triplet lookup failed.", exc_info=True
-            )
+            logger.warning(f"{component.capitalize()} graph triplet lookup failed.")
             self.health_report.record(
                 "graph_triplet_lookup_failed",
                 "Graph triplet lookup failed.",
@@ -235,9 +233,7 @@ class RetrievalStoreAccess:
         try:
             nodes = list(self.graph_store.get())
         except Exception:
-            logger.warning(
-                f"{component.capitalize()} concept enumeration failed.", exc_info=True
-            )
+            logger.warning(f"{component.capitalize()} concept enumeration failed.")
             self.health_report.record(
                 "concept_enumeration_failed",
                 "Graph concept enumeration failed.",
@@ -268,8 +264,7 @@ class RetrievalStoreAccess:
             nodes = list(self.graph_store.get(ids=[node_id]))
         except Exception:
             logger.warning(
-                f"{component.capitalize()} graph node lookup failed for {node_id}.",
-                exc_info=True,
+                "Graph node lookup failed.",
             )
             self.health_report.record(
                 "graph_node_lookup_failed",

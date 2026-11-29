@@ -38,6 +38,7 @@ from backend.utils.chat_limits import (
     current_evaluation_budget,
     provider_status_code,
 )
+from backend.utils.chat_tracing import without_automatic_tracing
 from backend.workflows.learner_reflex import ReflexLearnerWorkflow
 
 
@@ -257,6 +258,7 @@ async def run_controlled_live_scenario(
     trace_status = "success"
     started = time.monotonic()
     with (
+        without_automatic_tracing(),
         bind_chat_turn(turn_context),
         _evaluation_retry_guard(),
         _capture_openrouter_wire_usage(wrapper) as wire_usage_by_id,

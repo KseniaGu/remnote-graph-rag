@@ -1,0 +1,9 @@
+otlp:
+  translation_strategy: UnderscoreEscapingWithSuffixes
+  convert_histograms_to_nhcb: false
+
+storage:
+  tsdb:
+    retention:
+      time: 3d
+      size: 256MB

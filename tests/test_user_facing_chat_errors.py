@@ -141,10 +141,10 @@ def test_initialization_failure_hides_local_paths() -> None:
 
     with (
         patch(
-            "backend.workflows.learner_reflex.LangSmithSettings.configure",
+            "backend.workflows.learner_reflex.get_model_settings",
             side_effect=FileNotFoundError(private_path),
         ),
-        patch("backend.workflows.learner_reflex.logger.exception"),
+        patch("backend.workflows.learner_reflex.logger.error"),
         pytest.raises(WorkflowInitializationUnavailable) as raised,
     ):
         workflow._ensure_initialized()

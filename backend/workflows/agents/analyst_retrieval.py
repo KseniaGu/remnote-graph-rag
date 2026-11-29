@@ -1267,7 +1267,6 @@ class AnalystRetrievalPipeline:
             except Exception:
                 logger.warning(
                     "LLMRerank/Ollama imports failed; Analyst reranker disabled.",
-                    exc_info=True,
                 )
                 self.health_report.record(
                     "analyst_reranker_import_failed",
