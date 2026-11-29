@@ -638,10 +638,10 @@ class RuntimeEvaluationTests(unittest.TestCase):
         result = score_runtime_record(scenario, record)
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
-            write_runtime_artifacts(output, [record], [result], source="fixture")
-            manifest = json.loads(
-                (output / "manifest.json").read_text(encoding="utf-8")
+            _, manifest = write_runtime_artifacts(
+                output, [record], [result], source="fixture"
             )
+            self.assertFalse((output / "manifest.json").exists())
             summary = (output / "summary.md").read_text(encoding="utf-8")
 
         self.assertEqual(0, manifest["provider_calls_made_by_offline_scoring"])

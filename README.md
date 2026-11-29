@@ -76,6 +76,14 @@ The [evaluation overview](reports/evaluation/README.md) and [detailed system rep
 
 The [separate optimization experiment](reports/evaluation/experiments/README.md) compares retrieval variants and does not supply system-evaluation scores.
 
+Run a suite with `python scripts/evaluate.py {retrieval,offline,live,judge}`.
+Once collection commits its manifest, use
+`python scripts/build_evaluation_report.py RUN_A [RUN_B] --output-dir REPORT_DIR`
+to inspect saved results offline. The report accepts run directories or exact
+manifest paths. Prepared retrieval uses the selected storage manifest to verify
+reviewed relevance labels. Paired deltas also require matching verified local
+embedder content. [Offline fixture and archive recipes](docs/full_evaluation_report_runbook.md)
+
 Controlled live evaluations use a fresh output directory and keep a private checkpoint of completed observations if a batch stops. Cases requiring web research need `--allow-tavily` and a positive `--max-web-attempts`. [Runtime evaluation guide](docs/runtime_evaluation.md#commands)
 
 | Documentation | Purpose |

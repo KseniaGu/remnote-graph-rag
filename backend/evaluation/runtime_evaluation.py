@@ -9,7 +9,6 @@ import re
 import statistics
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from itertools import combinations
 from pathlib import Path
 from typing import Any, Literal
@@ -1450,32 +1449,23 @@ def write_runtime_artifacts(
     results: list[RuntimeCaseResult],
     *,
     source: str,
-    framework_results: list[dict[str, Any]] | None = None,
     judge_results: list[SemanticJudgeResult] | None = None,
     judge_provider_calls: int = 0,
-) -> dict[str, Any]:
-    """Writes inspectable JSONL detail plus concise JSON and Markdown summaries."""
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Writes canonical results and returns summary and manifest metadata."""
     output_dir.mkdir(parents=True, exist_ok=True)
     summary = summarize_runtime_results(records, results)
-    created_at = datetime.now(UTC).isoformat()
     _write_jsonl(output_dir / "runtime_records.jsonl", records)
     _write_jsonl(output_dir / "case_results.jsonl", results)
-    if framework_results is not None:
-        (output_dir / "framework_results.json").write_text(
-            json.dumps(framework_results, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
     if judge_results is not None:
         _write_jsonl(output_dir / "judge_results.jsonl", judge_results)
     (output_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    manifest = {
+    metadata = {
         "schema_version": SCHEMA_VERSION,
-        "created_at": created_at,
         "source": source,
         "record_count": len(records),
-        "framework": "agentevals" if framework_results is not None else "none",
         "judge_enabled": judge_results is not None,
         "judge_provider_calls": judge_provider_calls,
         "judge_result_count": len(judge_results or []),
@@ -1515,31 +1505,32 @@ def write_runtime_artifacts(
             }
         ),
     }
-    (output_dir / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    if judge_results is not None:
+        for name in ("runtime_records", "judge_results"):
+            metadata[f"{name}_sha256"] = hashlib.sha256(
+                (output_dir / f"{name}.jsonl").read_bytes()
+            ).hexdigest()
     (output_dir / "summary.md").write_text(
         _summary_markdown(
             summary,
             results,
-            framework_results,
             judge_results,
             judge_provider_calls,
         ),
         encoding="utf-8",
     )
-    return summary
+    return summary, metadata
 
 
 def evaluate_with_agentevals(
     scenario: RuntimeScenario, record: RuntimeRecord
 ) -> dict[str, Any]:
-    """Runs AgentEvals strict graph matching as an optional non-gating cross-check."""
+    """Runs the non-gating trajectory control for the WP1A archive experiment."""
     try:
         from agentevals.graph_trajectory.strict import graph_trajectory_strict_match
     except ImportError as exc:
         raise RuntimeError(
-            "AgentEvals is optional; install the evaluation dependency group first"
+            "AgentEvals requires the WP1A experiment environment"
         ) from exc
 
     allowed = scenario.expectations.allowed_worker_sequences
@@ -2909,7 +2900,6 @@ def _write_jsonl(path: Path, models: list[BaseModel]) -> None:
 def _summary_markdown(
     summary: dict[str, Any],
     results: list[RuntimeCaseResult],
-    framework_results: list[dict[str, Any]] | None,
     judge_results: list[SemanticJudgeResult] | None,
     judge_provider_calls: int,
 ) -> str:
@@ -2970,22 +2960,6 @@ def _summary_markdown(
                 f"| {item.scenario_id} | {item.dimension} | {item.status} | "
                 f"{item.score if item.score is not None else 'n/a'} | {reason} |"
             )
-    if framework_results is not None:
-        lines.extend(
-            [
-                "",
-                "## Optional AgentEvals cross-check",
-                "",
-                "These strict trajectory results are inspectable but non-gating.",
-                "",
-                "| Scenario | Status |",
-                "| --- | --- |",
-            ]
-        )
-        lines.extend(
-            f"| `{item['scenario_id']}` | {item['status']} |"
-            for item in framework_results
-        )
     return "\n".join(lines) + "\n"
 
 

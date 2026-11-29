@@ -32,7 +32,6 @@ from backend.evaluation.runtime_evaluation import (  # noqa: E402
     SEMANTIC_JUDGE_OUTPUT_TOKEN_LIMITS,
     SEMANTIC_JUDGE_RUBRICS,
     RuntimeRecord,
-    evaluate_with_agentevals,
     evaluate_with_openevals_judge,
     load_runtime_records,
     load_runtime_scenarios,
@@ -64,12 +63,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     _add_common_args(offline)
     offline.add_argument("--trace-export", type=Path, default=DEFAULT_TRACE_EXPORT)
-    offline.add_argument(
-        "--framework",
-        choices=("none", "agentevals"),
-        default="none",
-        help="Optional non-gating trajectory cross-check (default: none).",
-    )
 
     live = subparsers.add_parser(
         "live", help="Explicitly invoke selected cases through the compiled workflow."
@@ -110,11 +103,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--allow-expanded-live-suite",
         action="store_true",
         help="Permit more than three total live runs after explicit quota review.",
-    )
-    live.add_argument(
-        "--framework",
-        choices=("none", "agentevals"),
-        default="none",
     )
 
     judge = subparsers.add_parser(
@@ -259,7 +247,9 @@ def _default_output_dir(command: str, evaluation_root: Path) -> Path:
 
 def run_offline(args: argparse.Namespace) -> int:
     output_dir = args.output_dir or _default_output_dir("offline", args.evaluation_root)
+    _require_unused_output(output_dir)
     args._active_output_dir = output_dir
+    scenario_contract = hashlib.sha256(args.scenarios.read_bytes()).hexdigest()
     scenarios = load_runtime_scenarios(args.scenarios)
     runs = load_trace_export(args.trace_export)
     records = normalize_trace_export(runs, scenarios)
@@ -268,19 +258,11 @@ def run_offline(args: argparse.Namespace) -> int:
         score_runtime_record(scenario_by_id[record.scenario_id], record)
         for record in records
     ]
-    framework_results = None
-    if args.framework == "agentevals":
-        framework_results = [
-            evaluate_with_agentevals(scenario_by_id[record.scenario_id], record)
-            for record in records
-        ]
-    output_dir = args._active_output_dir
-    summary = write_runtime_artifacts(
+    summary, metadata = write_runtime_artifacts(
         output_dir,
         records,
         results,
         source=str(args.trace_export),
-        framework_results=framework_results,
     )
     register_completed_run(
         output_dir,
@@ -288,7 +270,6 @@ def run_offline(args: argparse.Namespace) -> int:
         invocation={
             "trace_export": str(args.trace_export),
             "scenarios": str(args.scenarios),
-            "framework": args.framework,
         },
         configuration={
             "trace_source_configuration_status": sorted(
@@ -302,7 +283,7 @@ def run_offline(args: argparse.Namespace) -> int:
             ),
             "scenario_versions": {item.id: item.version for item in scenarios},
         },
-        evaluation_root=args.evaluation_root,
+        metadata={**metadata, "scenario_contract_sha256": scenario_contract},
     )
     print(
         f"Offline evaluation wrote {len(records)} records to {output_dir} "
@@ -326,6 +307,7 @@ async def run_live(args: argparse.Namespace) -> int:
         raise ValueError("live evaluation requires --confirm-provider-calls")
     repetitions = _live_repetitions(args)
 
+    scenario_contract = hashlib.sha256(args.scenarios.read_bytes()).hexdigest()
     scenarios = load_runtime_scenarios(args.scenarios)
     scenario_by_id = {scenario.id: scenario for scenario in scenarios}
     unknown = sorted(set(args.case_id) - set(scenario_by_id))
@@ -397,18 +379,11 @@ async def run_live(args: argparse.Namespace) -> int:
             score_runtime_record(scenario_by_id[record.scenario_id], record)
             for record in records
         ]
-        framework_results = None
-        if args.framework == "agentevals":
-            framework_results = [
-                evaluate_with_agentevals(scenario_by_id[record.scenario_id], record)
-                for record in records
-            ]
-        summary = write_runtime_artifacts(
+        summary, metadata = write_runtime_artifacts(
             output_dir,
             records,
             results,
             source="controlled_live",
-            framework_results=framework_results,
         )
         register_completed_run(
             output_dir,
@@ -417,7 +392,6 @@ async def run_live(args: argparse.Namespace) -> int:
                 "case_ids": [item.id for item in selected],
                 "repetitions": args.repetitions,
                 "selected_repetitions": repetitions,
-                "framework": args.framework,
                 "allow_tavily": args.allow_tavily,
             },
             configuration={
@@ -426,7 +400,7 @@ async def run_live(args: argparse.Namespace) -> int:
                 "scenario_versions": {item.id: item.version for item in selected},
                 "evaluation_guard": budget.provenance(),
             },
-            evaluation_root=args.evaluation_root,
+            metadata={**metadata, "scenario_contract_sha256": scenario_contract},
         )
         checkpoint.unlink()
         actual_attempts = (
@@ -462,14 +436,13 @@ def _resolve_source_records(
     run_root = evaluation_root / "runs"
     if source_run != "latest":
         candidate = run_root / str(source_run) / "runtime_records.jsonl"
-        if (candidate.parent / LIVE_RUNTIME_CHECKPOINT).exists():
-            manifest = _run_manifest(candidate.parent / "manifest.json")
-            if (
-                not is_evaluation_report_schema(manifest.get("report_schema_version"))
-                or manifest.get("run_kind") != "live"
-                or manifest.get("status") != "completed"
-            ):
-                raise ValueError(f"runtime source run is incomplete: {source_run}")
+        manifest = _run_manifest(candidate.parent / "manifest.json")
+        registered = is_evaluation_report_schema(manifest.get("report_schema_version"))
+        if (registered and manifest.get("status") != "completed") or (
+            (candidate.parent / LIVE_RUNTIME_CHECKPOINT).exists()
+            and not (registered and manifest.get("run_kind") == "live")
+        ):
+            raise ValueError(f"runtime source run is incomplete: {source_run}")
         if not candidate.is_file():
             raise ValueError(f"runtime source run not found: {source_run}")
         return candidate
@@ -503,6 +476,7 @@ def run_judge(args: argparse.Namespace) -> int:
     output_dir = args.output_dir or _default_output_dir("judge", args.evaluation_root)
     _require_unused_output(output_dir)
 
+    scenario_contract = hashlib.sha256(args.scenarios.read_bytes()).hexdigest()
     scenarios = load_runtime_scenarios(args.scenarios)
     scenario_by_id = {scenario.id: scenario for scenario in scenarios}
     unknown = sorted(set(args.case_id) - set(scenario_by_id))
@@ -620,7 +594,7 @@ def run_judge(args: argparse.Namespace) -> int:
         attempted_calls = sum(
             (result.usage.provider_attempts or 0) for result in judge_results
         )
-        write_runtime_artifacts(
+        _, metadata = write_runtime_artifacts(
             output_dir,
             published_records,
             scenario_results,
@@ -651,7 +625,7 @@ def run_judge(args: argparse.Namespace) -> int:
                 ),
                 "evaluation_guard": budget.provenance(),
             },
-            evaluation_root=args.evaluation_root,
+            metadata={**metadata, "scenario_contract_sha256": scenario_contract},
         )
         succeeded = sum(result.status == "success" for result in judge_results)
         skipped = sum(result.status == "skipped" for result in judge_results)
@@ -688,7 +662,6 @@ def main(argv: list[str] | None = None) -> int:
                     if hasattr(args, "_budget")
                     else None,
                 },
-                evaluation_root=args.evaluation_root,
             )
         print(f"Runtime evaluation failed: {exc}", file=sys.stderr)
         return 2

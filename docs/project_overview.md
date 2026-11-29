@@ -454,20 +454,13 @@ headroom and per-invocation limits before dispatch. See the
 The historical accounting remains separate. Production index storage defaults
 to Redis; the evaluation runbook describes the explicit local index option.
 
-`backend/evaluation/evaluation_reporting.py` registers both executors in
-immutable evaluation history under `data/evaluation` and renders one
-per-content-fingerprint scorecard without an overall quality score or status.
-Its coverage contract accounts for retrieval, offline/live runtime, required
-repetitions, AgentEvals when requested, every semantic dimension, relevance
-labels, and provenance. Deterministic
-invocations use their newest completed run; live repetitions accumulate; failed
-runs remain inspectable without replacing completed snapshots. Generated
-reports, raw artifacts, OS metadata, and caches do not affect content identity.
-Historical trace configuration is `needs verification` unless trace metadata
-proves it. AgentEvals/OpenEvals stay optional. Explicit, completeness-aware
-publication writes sanitized,
-commit-friendly scorecards and provenance to `reports/evaluation` without
-copying raw traces or evidence. See [the evaluation guide](runtime_evaluation.md),
+Use `scripts/evaluate.py` to select prepared retrieval, offline trace replay,
+controlled live, or saved-input judging. Each executor writes canonical results
+and commits one manifest under `data/evaluation` by default. Snapshot-bound
+retrieval metrics require a match with the selected prepared-storage manifest.
+The offline `scripts/build_evaluation_report.py` command reads one or two
+explicit runs and writes a compact JSON and Markdown view. Failed and
+interrupted runs remain inspectable. See [the evaluation guide](runtime_evaluation.md),
 [generated runtime scenario review](../backend/evaluation/cases/runtime/scenarios_review.md), and
 [retrieval contract](../backend/evaluation/cases/retrieval/benchmark_cases.jsonl).
 

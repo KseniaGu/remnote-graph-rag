@@ -136,12 +136,14 @@ retrieval. The current vector store embeds child passage nodes, reported as
 docstore/property graph as evidence units and are recovered from passage hits at
 retrieval time.
 
-For deterministic retrieval evaluation against the local final storage:
+For deterministic retrieval evaluation against the local final storage, select
+the prepared directory explicitly. Snapshot-bound metrics use the selected
+manifest digest. See the [evaluation runbook](full_evaluation_report_runbook.md).
 
 ```bash
 RUN_ROOT="data/production/full_optimized_pipeline_run"
 
-uv run --locked --group scripts python scripts/evaluate_retrieval_pipeline.py \
+uv run --locked --group scripts python scripts/evaluate.py retrieval \
   --storage-dir "storage" \
   --raw-data-dir "data/raw/AI Research" \
   --benchmark-file "backend/evaluation/cases/retrieval/benchmark_cases.jsonl" \
@@ -164,7 +166,7 @@ example:
 ```bash
 RUN_ROOT="data/production/full_optimized_pipeline_run"
 
-uv run --locked --group scripts python scripts/evaluate_retrieval_pipeline.py \
+uv run --locked --group scripts python scripts/evaluate.py retrieval \
   --storage-dir "storage" \
   --raw-data-dir "data/raw/AI Research" \
   --benchmark-file "backend/evaluation/cases/retrieval/benchmark_cases.jsonl" \
@@ -177,7 +179,7 @@ To check the benchmark IDs before loading embeddings or running retrieval:
 ```bash
 RUN_ROOT="data/production/full_optimized_pipeline_run"
 
-uv run --locked --group scripts python scripts/evaluate_retrieval_pipeline.py \
+uv run --locked --group scripts python scripts/evaluate.py retrieval \
   --storage-dir "storage" \
   --raw-data-dir "data/raw/AI Research" \
   --benchmark-file "backend/evaluation/cases/retrieval/benchmark_cases.jsonl" \
@@ -221,7 +223,7 @@ Run a smaller subset while reviewing or debugging a failure:
 ```bash
 RUN_ROOT="data/production/full_optimized_pipeline_run"
 
-uv run --locked --group scripts python scripts/evaluate_retrieval_pipeline.py \
+uv run --locked --group scripts python scripts/evaluate.py retrieval \
   --storage-dir "storage" \
   --raw-data-dir "data/raw/AI Research" \
   --benchmark-file "backend/evaluation/cases/retrieval/benchmark_cases.jsonl" \
@@ -239,7 +241,7 @@ For unscored retrieval debugging with the default exploratory queries:
 ```bash
 RUN_ROOT="data/production/full_optimized_pipeline_run"
 
-uv run --locked --group scripts python scripts/evaluate_retrieval_pipeline.py \
+uv run --locked --group scripts python scripts/evaluate.py retrieval \
   --storage-dir "storage" \
   --raw-data-dir "data/raw/AI Research" \
   --output-dir "$RUN_ROOT/retrieval_debug/local_final_storage" \
@@ -318,7 +320,7 @@ uv run --locked --group scripts python scripts/build_postprocessed_graph_storage
 Evaluate that review storage before promoting it:
 
 ```bash
-uv run --locked --group scripts python scripts/evaluate_retrieval_pipeline.py \
+uv run --locked --group scripts python scripts/evaluate.py retrieval \
   --storage-dir "$RUN_ROOT/final_storage_concept_hardened" \
   --raw-data-dir "data/raw/AI Research" \
   --output-dir "$RUN_ROOT/retrieval_debug/concept_hardened" \

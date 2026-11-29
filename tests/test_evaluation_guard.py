@@ -5,7 +5,6 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from synthetic_runtime import make_scenario
 
-from backend.evaluation import evaluation_reporting
 from backend.evaluation.request_guard import EvaluationGuard, EvaluationGuardExceeded
 from backend.evaluation.runtime_evaluation import RuntimeRecord, load_runtime_records
 from backend.utils.chat_limits import (
@@ -314,7 +313,19 @@ def test_live_cli_uses_guard_at_workflow_boundary(tmp_path, monkeypatch):
     assert ledger.exists()
 
 
-def test_judge_429_preserves_private_partial_diagnostics(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("rate_limited", "dimension"),
+    [
+        (False, "analyst_usefulness"),
+        (False, "conversational_continuity"),
+        (True, "analyst_usefulness"),
+    ],
+)
+def test_saved_input_judge_finalizes_or_checkpoints(
+    tmp_path, monkeypatch, rate_limited, dimension
+):
+    import hashlib
+
     from synthetic_runtime import make_scenario, root_run
 
     from backend.evaluation.runtime_evaluation import (
@@ -325,7 +336,7 @@ def test_judge_429_preserves_private_partial_diagnostics(tmp_path, monkeypatch):
     from scripts import evaluate_runtime_workflow as cli
 
     scenario = make_scenario()
-    scenario.expectations.judge_dimensions = ["analyst_usefulness"]
+    scenario.expectations.judge_dimensions = [dimension]
     record = normalize_trace_runs(root_run(), scenario)
     records = tmp_path / "records.jsonl"
     records.write_text(record.model_dump_json() + "\n")
@@ -343,42 +354,60 @@ def test_judge_429_preserves_private_partial_diagnostics(tmp_path, monkeypatch):
         scenario_version=scenario.version,
         run_id=record.run_id,
         repetition=1,
-        dimension="analyst_usefulness",
+        dimension=dimension,
         judge_provider="openrouter",
         judge_model="test/model",
-        status="error",
-        http_status_code=429,
+        status="error" if rate_limited else "success",
+        score=None if rate_limited else True,
+        http_status_code=429 if rate_limited else 200,
     )
     monkeypatch.setattr(
         cli, "evaluate_with_openevals_judge", lambda *args, **kwargs: result
     )
     output = tmp_path / "run"
-    assert (
-        cli.main(
-            [
-                "judge",
-                "--records",
-                str(records),
-                "--case-id",
-                scenario.id,
-                "--dimension",
-                "analyst_usefulness",
-                "--judge-provider",
-                "openrouter",
-                "--judge-model",
-                "test/model",
-                "--confirm-provider-calls",
-                "--output-dir",
-                str(output),
-                "--evaluation-root",
-                str(tmp_path / "eval"),
-            ]
+    assert cli.main(
+        [
+            "judge",
+            "--records",
+            str(records),
+            "--case-id",
+            scenario.id,
+            "--dimension",
+            dimension,
+            "--judge-provider",
+            "openrouter",
+            "--judge-model",
+            "test/model",
+            "--confirm-provider-calls",
+            "--output-dir",
+            str(output),
+            "--evaluation-root",
+            str(tmp_path / "eval"),
+        ]
+    ) == (2 if rate_limited else 0)
+    manifest = json.loads((output / "manifest.json").read_bytes())
+    assert manifest["status"] == ("failed" if rate_limited else "completed")
+    if rate_limited:
+        assert (
+            '"http_status_code":429'
+            in (output / "partial_judge_results.jsonl").read_text()
         )
-        == 2
-    )
-    assert (
-        '"http_status_code":429' in (output / "partial_judge_results.jsonl").read_text()
-    )
+        assert not (output / "judge_results.jsonl").exists()
+    else:
+        for name in ("runtime_records", "judge_results"):
+            assert (
+                manifest[f"{name}_sha256"]
+                == hashlib.sha256((output / f"{name}.jsonl").read_bytes()).hexdigest()
+            )
+        from scripts.build_evaluation_report import main as report
+
+        view = tmp_path / "view"
+        assert report([str(output), "--output-dir", str(view)]) == 0
+        (run,) = json.loads((view / "comparison.json").read_bytes())["runs"]
+        (row,) = run["rows"]
+        assert row["metrics"][dimension]["value"] is True
+        assert "conversation_relevance" not in row["metrics"]
+        assert run["diagnostics"] == []
 
 
 @pytest.fixture
@@ -551,7 +580,8 @@ def test_live_interrupted_before_registration_is_not_selectable(
     for source in (output.name, "latest"):
         with pytest.raises(ValueError):
             cli._resolve_source_records(source, None, evaluation_root, [cases[0].id])
-    assert evaluation_reporting.build_evaluation_reports(evaluation_root) == {}
+    assert not (output / "manifest.json").exists()
+    assert not (evaluation_root / "latest.json").exists()
     checkpoint = output / "partial_runtime_records.jsonl"
     assert load_runtime_records(checkpoint) == load_runtime_records(canonical)
     assert (
@@ -563,15 +593,9 @@ def test_live_interrupted_before_registration_is_not_selectable(
     workflow.assert_awaited_once()
 
 
-@pytest.mark.parametrize("framework", ["none", "agentevals"])
-def test_live_success_registers_canonical_artifacts_once(
-    live_batch, monkeypatch, framework
-):
-    if framework == "agentevals":
-        pytest.importorskip("agentevals")
+def test_live_success_registers_canonical_artifacts_once(live_batch, monkeypatch):
     cases, output, evaluation_root, guard, argv = live_batch
     monkeypatch.setattr(cli, "run_controlled_live_scenario", _synthetic_observation)
-    argv += ["--framework", framework]
     argv += [flag for case in cases for flag in ("--case-id", case.id)]
     assert cli.main(argv) == 0
 
@@ -592,7 +616,6 @@ def test_live_success_registers_canonical_artifacts_once(
     ]
     manifest = json.loads((output / "manifest.json").read_text())
     assert manifest["status"] == "completed"
-    assert manifest["framework"] == framework
     assert (
         manifest["record_count"]
         == manifest["runtime_provider_attempts"]
@@ -601,14 +624,8 @@ def test_live_success_registers_canonical_artifacts_once(
     )
     assert "partial_runtime_records.jsonl" not in manifest["artifacts"]
     assert not (output / "partial_runtime_records.jsonl").exists()
-    if framework == "agentevals":
-        checks = json.loads((output / "framework_results.json").read_text())
-        assert [(row["scenario_id"], row["run_id"]) for row in checks] == [
-            (case_id, run_id) for case_id, _, run_id in expected
-        ]
-    report = json.loads((evaluation_root / "latest.json").read_text())
-    assert report["contributing_run_ids"] == [output.name]
-    assert report["runtime_task_behavior"]["run_count"] == 2
+    assert not (evaluation_root / "latest.json").exists()
+    assert not (output / "framework_results.json").exists()
     for source in (output.name, "latest"):
         assert (
             cli._resolve_source_records(
@@ -667,3 +684,42 @@ def test_live_tavily_preflight(
         workflow.assert_awaited_once()
         assert guard.attempts == 1
         assert guard.allow_tavily is (selected == (1,))
+
+
+def test_live_interruption_after_manifest_commit_is_selectable(live_batch, monkeypatch):
+    from scripts.build_evaluation_report import main as report
+
+    cases, output, root, guard, argv = live_batch
+    workflow = AsyncMock(side_effect=_synthetic_observation)
+    monkeypatch.setattr(cli, "run_controlled_live_scenario", workflow)
+    register = cli.register_completed_run
+
+    def interrupt_after_commit(*args, **kwargs):
+        register(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "register_completed_run", interrupt_after_commit)
+    with pytest.raises(KeyboardInterrupt):
+        cli.main([*argv, "--case-id", cases[0].id])
+
+    canonical = output / "runtime_records.jsonl"
+    checkpoint = output / "partial_runtime_records.jsonl"
+    manifest_path = output / "manifest.json"
+    original = manifest_path.read_bytes()
+    assert checkpoint.exists()
+    assert "partial_runtime_records.jsonl" not in json.loads(original)["artifacts"]
+    for source in (output.name, "latest"):
+        assert (
+            cli._resolve_source_records(source, None, root, [cases[0].id]) == canonical
+        )
+    assert report([str(output), "--output-dir", str(output)]) == 2
+    assert manifest_path.read_bytes() == original
+    destination = output.parent.parent / "view"
+    assert report([str(output), "--output-dir", str(destination)]) == 0
+    view = json.loads((destination / "comparison.json").read_text())
+    (arm,) = view["runs"]
+    assert arm["counts"]["rows"] == 1
+    assert arm["checkpoints"] == {}
+    assert arm["spending"]["provider_attempts"]["value"] == 1
+    assert guard.attempts == 1
+    workflow.assert_awaited_once()

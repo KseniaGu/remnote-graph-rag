@@ -735,7 +735,9 @@ def native_controls(cases, wire):
     )
     coverage = [
         score_case(
-            bench, ActualEvidence(source_chunk_ids_ranked=ids, source_excerpts=evidence)
+            bench,
+            ActualEvidence(source_chunk_ids_ranked=ids, source_excerpts=evidence),
+            observed_storage_snapshot=FIXTURE_SHA,
         ).scores["context_recall"]
         for ids in (list(evidence), ["1"])
     ]

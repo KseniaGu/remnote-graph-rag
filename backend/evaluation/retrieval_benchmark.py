@@ -467,7 +467,7 @@ class CaseResult:
     passed: bool | None
     scores: dict[str, float | int | None]
     variant: str | None = None
-    diagnostics: dict[str, float | int | None] = field(default_factory=dict)
+    diagnostics: dict[str, Any] = field(default_factory=dict)
     failures: list[str] = field(default_factory=list)
     missing_required: dict[str, list[Any]] = field(default_factory=dict)
     forbidden_hits: dict[str, list[Any]] = field(default_factory=dict)
@@ -663,11 +663,12 @@ def score_case(
     catalog: EvidenceCatalog | None = None,
     *,
     variant: str | None = None,
+    observed_storage_snapshot: str | None = None,
 ) -> CaseResult:
     """Scores one retrieval result using metrics shared by both retrieval modes."""
     catalog = catalog or EvidenceCatalog()
     scores: dict[str, float | int | None] = {}
-    diagnostics: dict[str, float | int | None] = {}
+    diagnostics: dict[str, Any] = {}
     failures: list[str] = []
     missing_required: dict[str, list[Any]] = {}
 
@@ -752,7 +753,7 @@ def score_case(
         else _int_metric(actual.graph_metrics, "dangling_edge_count")
     )
     scores["chunk_node_count"] = None if source_only else _chunk_node_count(actual)
-    context_scores = _score_context_relevance(case, actual)
+    context_scores = _score_context_relevance(case, actual, observed_storage_snapshot)
     scores.update(context_scores["scores"])
     diagnostics.update(context_scores["diagnostics"])
 
@@ -1081,7 +1082,7 @@ def render_markdown_summary(summary: dict[str, Any], results: list[CaseResult]) 
 
 
 def _score_context_relevance(
-    case: BenchmarkCase, actual: ActualEvidence
+    case: BenchmarkCase, actual: ActualEvidence, observed_storage_snapshot: str | None
 ) -> dict[str, dict[str, Any]]:
     review = case.context_relevance
     scores: dict[str, float | None] = {
@@ -1094,9 +1095,15 @@ def _score_context_relevance(
     }
     if case.mode != "analyst" or review.review_status != "reviewed":
         return {"scores": scores, "diagnostics": diagnostics}
+    if observed_storage_snapshot != review.storage_snapshot:
+        diagnostics["context_relevance_unavailable_reason"] = (
+            "snapshot_mismatch" if observed_storage_snapshot else "snapshot_missing"
+        )
+        return {"scores": scores, "diagnostics": diagnostics}
     top_ten = actual.source_chunk_ids_ranked[:10]
     missing_labels = [item for item in top_ten if item not in review.labels]
     if missing_labels:
+        diagnostics["context_relevance_unavailable_reason"] = "labels_missing"
         diagnostics["context_relevance_missing_labels"] = missing_labels
         return {"scores": scores, "diagnostics": diagnostics}
     weights = {
@@ -1204,12 +1211,10 @@ def render_context_relevance_review(
                 "",
                 f"- Queries: {', '.join(case.queries)}",
                 f"- Annotation status: {case.context_relevance.review_status}",
-                "- Storage snapshot: "
-                + (
-                    case.context_relevance.storage_snapshot
-                    or observed_storage_snapshot
-                    or "needs review"
-                ),
+                "- Observed storage snapshot: "
+                + (observed_storage_snapshot or "unverified"),
+                "- Reviewed storage snapshot: "
+                + (case.context_relevance.storage_snapshot or "needs review"),
                 "",
                 "| Rank | Evidence ID | Source path | Bounded excerpt | Proposed label | Answer points |",
                 "| ---: | --- | --- | --- | --- | --- |",

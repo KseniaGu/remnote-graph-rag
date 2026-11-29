@@ -1,6 +1,6 @@
 # Graph RAG evaluation
 
-Updated: 2026-10-26
+Updated 2026-11-28
 
 ## Purpose and boundary
 
@@ -16,12 +16,10 @@ The default baseline is intentionally asymmetric:
 - one tool per worker invocation: current workflow boundary
 - live, Tavily, and semantic-judge calls: disabled without explicit confirmation
 
-Retrieval and runtime remain separate executors because they answer different
-diagnostic questions. Their completed runs are combined into one
-per-fingerprint scorecard. The scorecard has no overall score and no overall
-status. Its Markdown view uses human-readable labels, grouped subtables, and
-collapsible diagnostic detail; its JSON companion remains the fully inspectable
-machine-readable representation.
+Use one command to select the retrieval, offline replay, controlled live, or
+saved-input judge suite. The specialized executors collect run artifacts. The
+offline report command reads one or two explicit runs and projects their stored
+results without dispatch or rescoring.
 
 ## Components
 
@@ -31,10 +29,11 @@ machine-readable representation.
 | `backend/evaluation/runtime_evaluation.py` | Canonical runtime observations, trace normalization, deterministic checks, reliability metrics, and optional semantic judges. |
 | `backend/evaluation/runtime_live.py` | Controlled headless invocation of the production LangGraph workflow. |
 | `backend/evaluation/request_guard.py` | Evaluation-only locked reservation ledger and quota limits. |
-| `backend/evaluation/evaluation_reporting.py` | Immutable run registration, fingerprints, aggregation, scorecard rendering, and sanitized publication. |
+| `backend/evaluation/evaluation_reporting.py` | Run registration, fingerprints, and runtime usage accounting. |
 | `scripts/evaluate_retrieval_pipeline.py` | Retrieval executor and relevance-review command. |
-| `scripts/evaluate_runtime_workflow.py` | Offline, live, optional AgentEvals, and optional judge modes. |
-| `scripts/build_evaluation_report.py` | Rebuild reports from evaluation history and optionally publish a commit-friendly snapshot. |
+| `scripts/evaluate_runtime_workflow.py` | Offline, controlled live, and saved-input judge execution. |
+| `scripts/evaluate.py` | Ordinary run command for both specialized executors. |
+| `scripts/build_evaluation_report.py` | Offline JSON and Markdown for one saved run or an explicit comparison. |
 
 The authoritative contracts are
 [`backend/evaluation/cases/retrieval/benchmark_cases.jsonl`](../backend/evaluation/cases/retrieval/benchmark_cases.jsonl)
@@ -132,27 +131,21 @@ PY
 
 ## Commands
 
-For an end-to-end sequence that produces every report block, including human
-context-relevance annotation, use
-[full_evaluation_report_runbook.md](full_evaluation_report_runbook.md). The
-commands below describe individual evaluator modes.
-
-The [retrieval comparison guide](../reports/evaluation/experiments/retrieval-comparison/report.md) defines the offline
-source-only, graph-assisted, reranked, and legacy arms, their measurement
-boundaries, and the review required before drawing paired comparisons.
+See the [evaluation runbook](full_evaluation_report_runbook.md) for an offline
+fixture, a prepared-storage example, and the historical reproduction commands.
+The specialized scripts remain available for existing diagnostic callers.
 
 ### Output-directory behavior
 
-Both executors allocate a unique immutable directory under
-`data/evaluation/runs` when `--output-dir` is omitted. This is the canonical
-behavior and makes every completed run discoverable by the report builder.
-Explicit output directories are intended for isolated diagnostics; keep one
-under the selected evaluation root's `runs/` if it must be aggregated.
+Both executors allocate unique run directories under `data/evaluation/runs`
+when `--output-dir` is omitted. The runner commits a completed manifest after
+writing canonical result files. Explicit output directories work with the
+report command. Use a fresh directory for each new collection.
 
 Default retrieval baseline:
 
 ```bash
-uv run --locked python scripts/evaluate_retrieval_pipeline.py \
+python scripts/evaluate.py retrieval \
   --mode both \
   --analyst-variant legacy_vector_context \
   --visualizer-variant optimized \
@@ -163,7 +156,7 @@ uv run --locked python scripts/evaluate_retrieval_pipeline.py \
 Optional optimized Analyst comparison:
 
 ```bash
-uv run --locked python scripts/evaluate_retrieval_pipeline.py \
+python scripts/evaluate.py retrieval \
   --mode analyst \
   --analyst-variant optimized \
   --no-render-html
@@ -172,43 +165,31 @@ uv run --locked python scripts/evaluate_retrieval_pipeline.py \
 Validate benchmark references without loading an index:
 
 ```bash
-uv run --locked python scripts/evaluate_retrieval_pipeline.py \
+python scripts/evaluate.py retrieval \
   --validate-references-only
 ```
 
-Offline trace evaluation, with zero workflow/provider/Tavily/judge calls:
+Offline replay consumes an explicit synthetic or approved saved trace export.
+The [synthetic fixture recipe](full_evaluation_report_runbook.md#offline-fixtures)
+creates both input files.
 
 ```bash
-uv run --locked python scripts/evaluate_runtime_workflow.py offline
+python scripts/evaluate.py offline --scenarios "$FIXTURE/scenarios.json" \
+  --trace-export "$FIXTURE/trace.json" --output-dir "$FIXTURE/replay"
 ```
-
-Optional AgentEvals strict-trajectory cross-check:
-
-```bash
-uv sync --locked --group evaluation
-uv run --locked --group evaluation python scripts/evaluate_runtime_workflow.py offline \
-  --framework agentevals
-```
-
-The AgentEvals option still performs complete native offline scoring. It then
-runs `graph_trajectory_strict_match` against each allowed worker sequence and
-writes `framework_results.json`. It is deterministic, local, non-gating, and
-appears only in Diagnostics. It does not score tools, retrieval, grounding,
-answers, tokens, or latency. Run either native-only offline mode or the
-AgentEvals form for one export, not both, to avoid duplicate observations.
 
 Provider-consuming commands require a reviewed fresh quota file and explicit
 confirmation. For example:
 
 ```bash
-uv run --locked python scripts/evaluate_runtime_workflow.py live \
+python scripts/evaluate.py live \
   --provider-quota "$EVALUATION_QUOTA" --max-provider-attempts 6 \
   --case-id out_of_scope_biological_cats --confirm-provider-calls
 
-uv run --locked --group evaluation python scripts/evaluate_runtime_workflow.py judge \
+python scripts/evaluate.py judge \
   --provider-quota "$EVALUATION_QUOTA" --max-provider-attempts 1 \
   --judge-provider openrouter --judge-model "$JUDGE_MODEL" \
-  --source-run latest --case-id local_transformer_answer_success \
+  --source-run "$RUNTIME_RUN_ID" --case-id local_transformer_answer_success \
   --dimension claim_faithfulness --confirm-provider-calls
 ```
 
@@ -219,7 +200,7 @@ with `--repetitions N`.
 `--capture-diagnostics` intentionally saves private callback details under the
 run's `diagnostics/` directory. The default evaluation root is ignored; custom
 `--output-dir` or `--evaluation-root` paths may not be ignored and must be kept
-private. Publication does not copy raw diagnostics or checkpoints.
+private. Keep raw diagnostics and checkpoints in the private run directory.
 
 Each live invocation claims its output directory before dispatch. A manifest or
 checkpoint, including an empty checkpoint from a stop during the first case,
@@ -235,8 +216,9 @@ is committed. The guard ledger retains that reservation.
 
 A completed live run has a registered completed manifest and canonical
 `runtime_records.jsonl` and `case_results.jsonl` files. The runner removes the
-checkpoint after registration. Before that manifest is committed, the batch
-contributes nothing to completed-run scorecards. Both `--source-run latest`
+checkpoint after registration. An interruption after registration may leave the
+checkpoint alongside a valid completed run. The report counts only the canonical
+results in that case. Before commit, the batch contributes no completed results. Both `--source-run latest`
 and exact run-ID lookup skip it, even if canonical files exist.
 Judge results are also saved incrementally to a private
 `partial_judge_results.jsonl`, so an HTTP 429 or later failure preserves earlier
@@ -278,7 +260,7 @@ titles, disambiguation rules, and incidental retrieved details are not answer
 facts. The sheet never writes labels back to the benchmark:
 
 ```bash
-uv run --locked python scripts/evaluate_retrieval_pipeline.py \
+python scripts/evaluate.py retrieval \
   --mode analyst \
   --analyst-variant legacy_vector_context \
   --analyst-reranker-mode disabled \
@@ -286,147 +268,33 @@ uv run --locked python scripts/evaluate_retrieval_pipeline.py \
   --write-relevance-review backend/evaluation/cases/retrieval/context_relevance_review.md
 ```
 
-Rebuild reports without running retrieval or the workflow:
+## Report from saved results
 
 ```bash
-uv run --locked python scripts/build_evaluation_report.py
+python scripts/build_evaluation_report.py "$RUN_A" --output-dir "$REPORT_DIR"
+python scripts/build_evaluation_report.py "$RUN_A/manifest.json" "$RUN_B" \
+  --output-dir "$PAIR_REPORT_DIR"
 ```
 
-Audit one exact scorecard after a campaign:
+The command reads only the selected directories or the run directories containing
+the specified manifests. It writes `comparison.json` and `comparison.md` to an
+independent destination. Re-run the report after collection or a report error.
+Collection status and source artifacts are unchanged. Failed or checkpoint-only
+runs show execution and checkpoint diagnostics outside completed totals.
+The report requires matching artifact digests and an unambiguous observation
+identity before attaching a judge result. Older judge rows can remain unverified.
 
-```bash
-uv run --locked python scripts/build_evaluation_report.py \
-  --fingerprint "$EVAL_FINGERPRINT" \
-  --audit-completeness
-```
+Fingerprints include relevant code, prompts, dependencies, checked contracts,
+effective settings and storage manifests. Retrieval adds the selected benchmark file hash, effective prepared-storage
+manifest identity and verified embedder content identity to its fingerprint.
+Paired retrieval deltas require matching embedder identities. An unavailable or
+different identity produces a side-by-side view with the reason recorded.
+Runtime judge compatibility and lookup still use their existing fingerprint
+rules. Git revisions are provenance. Historical runs retain their original
+fingerprints and may lack explicit snapshot or contract fields.
 
-When the audit exits 0, publish it as a complete campaign:
-
-```bash
-uv run --locked python scripts/build_evaluation_report.py \
-  --fingerprint "$EVAL_FINGERPRINT" \
-  --confirm-complete \
-  --publish
-```
-
-When the audit exits 1 and the missing coverage is deliberately accepted for a
-partial verification snapshot, publish it explicitly as incomplete. One example
-is `retrieval_relevance_labels` while newly returned chunks await human review:
-
-```bash
-uv run --locked python scripts/build_evaluation_report.py \
-  --fingerprint "$EVAL_FINGERPRINT" \
-  --allow-incomplete \
-  --publish
-```
-
-Do not combine `--confirm-complete` and `--allow-incomplete`. An incomplete
-publication is not a full campaign: the override only permits publication while
-the missing requirements remain visible. The CLI accepts an exact fingerprint
-without either policy flag, but documented publication always pairs the exact
-fingerprint with one flag so intent is explicit.
-
-## Publish saved system evaluation
-
-Rebuild the consolidated system edition from the sanitized saved inputs without
-running an evaluation or rescoring historical observations:
-
-```bash
-uv run --locked python scripts/build_evaluation_report.py --publish \
-  --system-reference-scorecard reports/evaluation/history/2026-08-22_f8d6f3b6f3e0/scorecard.json \
-  --system-reference-provenance reports/evaluation/history/2026-08-22_f8d6f3b6f3e0/provenance.json \
-  --system-runtime reports/evaluation/history/controlled-observations/runtime.json \
-  --system-metrics reports/evaluation/inputs/runtime-metrics.json \
-  --system-judge reports/evaluation/inputs/system-judge-status.json
-```
-
-The publisher derives an immutable edition identity from the runtime publication ID
-and input hashes. A later edition on the same observation date can set a larger
-positive `publication_revision` in its runtime input to select it as latest.
-Per-dimension judge scores and statuses come from the supplied judge input; no
-overall quality score is inferred. The preserved scorecard presentation was
-checked against `main` commit `76659bd6c02de3d52815e48b5e9d0faa401e7a21`. The August scorecard and prior October snapshot remain unchanged. The edition
-contains separately identified August imported-trace/live results and October
-evaluator groups; it does not combine their scores or imply improvement.
-October metrics were derived from 12 already-scored completed live runs. Their
-manifest, case-result and runtime-record SHA256 identities, grouped by original
-fingerprint, are in the derived input and edition provenance. No case was rescored.
-To rederive the sanitized metrics from the original private run directories, pass
-all 12 completed directories using repeated `--scored-run-dir` options:
-
-```bash
-uv run --locked python scripts/build_evaluation_report.py --derive-saved-runtime \
-  --scored-run-dir "$SCORED_RUN_DIRECTORY" \
-  --derived-output /tmp/derived-runtime.json
-```
-
-The example illustrates one argument; reproduce this edition with all 12 run
-directories and verify the resulting hashes against the published provenance.
-Raw records and trace content remain private. The separate
-[retrieval optimization experiment](../reports/evaluation/experiments/README.md)
-keeps its own populations, scores and provenance and cannot replace the latest
-system report. The publication index is generated by the CLI, and older
-publications do not overwrite newer latest aliases.
-
-## Immutable history and fingerprints
-
-Evaluation artifacts use this layout:
-
-```text
-data/evaluation/
-├── runs/<run-id>/
-├── fingerprints/<fingerprint>/
-│   ├── scorecard.md
-│   ├── scorecard.json
-│   └── history.json
-├── latest.md
-└── latest.json
-```
-
-The root `latest.md` and `latest.json` are convenience copies of the most
-recently refreshed fingerprint scorecard. The `validation/<timestamp>/`
-directory instead contains disposable `benchmark_reference_report.json`
-preflights from `--validate-references-only`. They add no metrics, are not
-registered as runs, and do not contribute to history.
-
-Each run directory is immutable. A manifest records run kind/status, timestamps,
-invocation and invocation key, repository/source revision provenance, scoped
-application/evaluator/contract hashes, effective non-secret model/search/storage
-configuration, prompt selections, storage-manifest identity, provider/Tavily/
-judge counts, and artifact names.
-
-Fingerprints are content identities: application and evaluator code, prompts,
-machine-readable scenario/benchmark contracts, locked dependencies, effective
-application configuration, and prepared-storage manifests contribute. Generated
-`data/evaluation` and `reports/evaluation` artifacts, `.DS_Store`, caches,
-bytecode, and temporary files do not. Git revision and a trace's reported source
-revision remain provenance and do not split identical content. Executor-only
-arguments also do not split an otherwise identical application fingerprint.
-Different fingerprints are never aggregated.
-
-Model configuration snapshots retain provider-specific generation settings,
-including output limits, request timeouts, and reasoning options for every role
-and both Researcher stages. Earlier snapshots could omit these fields through
-base-class serialization. Capturing them now corrects effective fingerprint
-input completeness without changing the hash formula. Recursive secret
-redaction remains in place. Future fingerprints can therefore differ from older
-ones; historical runs and published reports are not regenerated or rewritten.
-
-For the same deterministic retrieval or offline invocation, only the newest
-completed run contributes to current metrics. Older and failed runs remain in
-`history.json`. Live repetitions accumulate. Judge rows aggregate only under
-the same dimension, provider, model, and rubric identity. Working
-`data/evaluation/latest.*` selects one fingerprint; published `reports/evaluation/latest.*`
-selects the newest observation and can present a separately identified saved bundle.
-
-Archived evaluation output and legacy scratch directories are excluded from current history.
-The report builder scans only `data/evaluation/runs/*/manifest.json`.
-
-The tracked publication layer is `reports/evaluation`. It contains only the
-selected reports, a generated index, and sanitized provenance. Raw traces,
-runtime records, evidence text, and tool outputs remain in ignored working
-history. See the full runbook for the detailed distinction between runs,
-fingerprints, working `latest` aliases, and published snapshots.
+See the [archive reproduction recipe](full_evaluation_report_runbook.md#archived-editions)
+for original dated editions and provenance.
 
 ## Canonical bounded observations
 
@@ -452,56 +320,6 @@ Both normalize to the existing graph observation fields. Historical traces can
 still supply Plotly figures and legacy tuples. Prepared retrieval measurements
 and optional Plotly exports continue to use the independent retrieval path.
 
-## Scorecard
-
-The report keeps distinct failure modes visible. Each generated scorecard includes
-machine-readable campaign coverage, every expected group and semantic dimension,
-offline/live sample counts, contributing source run IDs, and a definition table
-for every measurement family, so values can be traced to immutable detailed
-artifacts. Missing, skipped, successful, and failed judge dimensions remain
-visible; there is still no overall quality score or status.
-
-| Group | Measurements |
-| --- | --- |
-| Retrieval quality | Case pass rate; chunk, concept, and relation recall; ID/label/spec diagnostics; forbidden evidence; adequacy/errors; dangling edges and chunk nodes; Context Precision@10 and Context Recall when reviewed. |
-| Runtime task behavior | Task success; route and agent compliance; path efficiency; tool selection/arguments; one-tool compliance; local-to-web fallback; unnecessary web; source exhaustion; response, modality, termination, and graph contracts. |
-| Reliability | Repetition/sample count; pass rate and Wilson interval; route consistency; evidence-set Jaccard stability; basic loop rate; failure and truncation frequencies. |
-| Efficiency | Worker/model/provider/retry/Tavily counts; input/output/total tokens; tokens per successful run; time-to-resolution mean, median, and p95. |
-| Optional semantic quality | Claim counts and grounded-claim rate; Analyst usefulness; Mentor pedagogy; conversational continuity; graph usefulness. |
-| Diagnostics | Check reasons, trajectories, arguments, evidence and graph observations, stop reasons, failure classes, and run/configuration provenance. |
-
-### Completeness contract
-
-`coverage` is a machine-readable accounting contract, not an overall quality
-status. A complete campaign must contain the prepared-storage retrieval baseline
-with reviewed Context Precision@10/Recall, the trace-linked offline suite, every
-reviewed live scenario, three independent
-`researcher_structured_output_truncation_reliability` live observations, all
-five semantic dimensions accounted for as success/skipped/error, AgentEvals
-rows if that framework was requested, and invocation/configuration provenance.
-An optional judge is not required to succeed, but it may not disappear.
-
-Historical offline trace configuration is `verified` only when exported trace
-metadata carries an evaluation fingerprint. A revision such as
-`3cbef51-dirty` does not prove the exact dirty content; such records remain
-usable observations but are labeled `needs verification`. Runtime metrics keep
-combined values where useful while also exposing offline/live counts and failure
-breakdowns.
-
-Functional task success means every applicable gating contract passed. Routing,
-tools, fallback, modality, termination, graph validity, loop, worker-step, and
-Tavily bounds are gating. Model calls, provider attempts, retries, tokens, and
-latency are report-only initially. A missing observation is `N/A`/
-`not_observed`, not zero or success.
-
-The basic loop detector flags an identical worker/action signature repeated
-after orchestration, reports the repeated-action count, and contributes to loop
-rate. Semantic no-progress detection is deferred.
-
-Path efficiency is the shortest allowed completed worker path divided by
-observed worker steps, capped at 1. Incomplete or short-circuited runs are
-`N/A`.
-
 ## Token usage availability
 
 New evaluation captures use `event_unique_v1`: each distinct captured model-event
@@ -526,21 +344,12 @@ the adapter may have filled or coerced values. A uniquely identified JSON respon
 SDK before a model-end callback can retain its observed wire usage as a separate
 response observation; reservation counts remain independent.
 
-The evaluation keeps reported turn/root telemetry separate from event-derived
-usage; a partial nonzero subtotal does not replace fuller captured event data.
-For each field, report the observed/attempted request coverage, observed
-subtotal, and complete/eligible-run counts. Complete-run averages include
-known-zero runs and exclude partial or unavailable runs. Incomplete observed
-subtotals remain separately identified, and unknown denominators stay unknown.
-Missing token totals cannot pass a token budget as zero or establish a complete
-per-success cost. The tokens-per-success ratio is available only when all
-eligible runs have complete totals, their identities match their score rows,
-and no failed, uncertain or incomplete run artifact is missing. Missing
-manifests leave aggregate attempt and eligible-run totals unknown; known counts
-and unobserved manifests are reported separately. Failed and uncertain
-reservations remain spent regardless of token availability. Runtime and judge
-usage are separate; skipped judge jobs make no request, and a missing historical
-response or usage remains unavailable.
+The runtime summary keeps reported turn/root telemetry separate from event-derived
+usage and tracks observed and attempted requests by token field. The saved report
+shows per-observation counts and run-level reservation spending separately.
+A dispatch spent before an observation was written can appear only in the
+reservation total. Judge usage stays with its joined source observation and
+rubric. Missing token metadata is unavailable and observed zero stays zero.
 
 Legacy records without availability metadata retain `legacy_unknown` coverage:
 old default zeros are not evidence of actual zero usage. New captures identify
@@ -561,30 +370,13 @@ one returned top-10 item. If labels are not reviewed, or a reviewed run returns
 an unlabeled item, both metrics remain visibly `N/A`. Embeddings, BERT-like
 classifiers, and LLMs do not create ground truth automatically.
 
-`review_status: reviewed` alone is therefore insufficient for campaign
-completeness. Check the saved retrieval run before provider-consuming stages:
-
-```bash
-EVAL_RETRIEVAL_RUN_ID=<printed-retrieval-run-directory-name>
-
-jq -c 'select(.mode == "analyst")
-  | select(
-      (.scores.context_precision_at_10 == null)
-      or (.scores.context_recall == null)
-    )
-  | {
-      case_id,
-      review_status: .diagnostics.context_relevance_review_status,
-      missing_labels: (.diagnostics.context_relevance_missing_labels // [])
-    }' \
-  "data/evaluation/runs/$EVAL_RETRIEVAL_RUN_ID/case_results.jsonl"
-```
-
-No output means every current Analyst case produced both context metrics. If a
-new top-10 chunk is missing a label, update the authoritative benchmark and its
-Markdown review views, then start a fresh campaign because that contract change
-changes the fingerprint. Use `--allow-incomplete` only to publish the old
-scorecard as an explicitly partial snapshot; never rewrite its raw run.
+The scorer requires the manifest identity of the actual prepared storage selected
+by `--storage-dir` to match each reviewed case's recorded snapshot. Directory
+names alone provide no verification. A missing or different identity withholds
+both metrics and records `snapshot_missing` or `snapshot_mismatch`. An unverified
+remote store has no proved snapshot match. Independent reference and graph
+checks still apply. The review worksheet shows the observed and reviewed
+identities separately.
 
 Graph relevance stays separate: deterministic concept/relation coverage plus
 the optional graph-usefulness judge. It is not folded into Analyst Context
@@ -602,6 +394,8 @@ Semantic judges are non-gating and require explicit provider confirmation.
 - `mentor_pedagogy`
 - `conversational_continuity`
 - `graph_usefulness`
+
+The saved report preserves the `conversational_continuity` rubric key.
 
 The corrected non-claim prompt relies on the OpenEvals `score`/`reasoning`
 schema rather than embedding a second conflicting schema. New judgments use
@@ -671,7 +465,7 @@ failure classes, evaluator formulas, or scenario contracts change:
 4. Update this document, `README.md`, `docs/project_overview.md`, and
    `AGENTS.md` when maintenance guidance changes.
 5. Add/update deterministic tests for executable defaults and metric formulas.
-6. Rebuild scorecards; do not edit generated scorecards manually.
+6. Regenerate reports from their explicit saved inputs.
 7. Keep historical runs immutable and clearly label historical baseline claims.
 8. Do not run live, Tavily, or judge modes without separate explicit approval.
 

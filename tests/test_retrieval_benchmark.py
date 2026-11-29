@@ -257,7 +257,21 @@ class RetrievalBenchmarkTests(unittest.TestCase):
             source_excerpts={"chunk_a": "Useful evidence."},
         )
 
-        result = score_case(case, actual)
+        for snapshot, reason in (
+            (None, "snapshot_missing"),
+            ("different", "snapshot_mismatch"),
+        ):
+            unavailable = score_case(case, actual, observed_storage_snapshot=snapshot)
+            self.assertIsNone(unavailable.scores["context_precision_at_10"])
+            self.assertIsNone(unavailable.scores["context_recall"])
+            self.assertEqual(
+                reason, unavailable.diagnostics["context_relevance_unavailable_reason"]
+            )
+            self.assertTrue(unavailable.passed)
+
+        result = score_case(
+            case, actual, observed_storage_snapshot="fixture-storage-v1"
+        )
 
         self.assertEqual(0.15, result.scores["context_precision_at_10"])
         self.assertEqual(0.5, result.scores["context_recall"])
@@ -346,7 +360,7 @@ class RetrievalBenchmarkTests(unittest.TestCase):
         )
 
         self.assertIn(
-            "Storage snapshot: manifest.json@sha256:fixture",
+            "Observed storage snapshot: manifest.json@sha256:fixture",
             review,
         )
 
@@ -383,6 +397,7 @@ class RetrievalBenchmarkTests(unittest.TestCase):
         result = score_case(
             case,
             ActualEvidence(source_chunk_ids_ranked=["unreviewed_chunk"]),
+            observed_storage_snapshot="fixture-storage-v1",
         )
 
         self.assertIsNone(result.scores["context_precision_at_10"])
