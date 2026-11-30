@@ -81,11 +81,17 @@ The [evaluation overview](reports/evaluation/README.md) and [detailed system rep
 
 The [separate optimization experiment](reports/evaluation/experiments/README.md) compares retrieval variants and does not supply system-evaluation scores.
 
-Run a suite with `python scripts/evaluate.py {retrieval,offline,live,judge}`.
-Once collection commits its manifest, use
+Run a suite with `python scripts/evaluate.py {retrieval,offline,live,judge,tasks}`.
+The `tasks` command runs the 12-task, 20-submit scripted learner suite without
+provider calls. Learner fallback checks distinguish verified empty results from
+reviewed inadequate evidence. Use `python scripts/evaluate.py tasks --read-run RUN_DIR`
+to verify and rebuild a saved learner-task report.
+[Learner task review](backend/evaluation/cases/tasks/tasks_review.md)
+
+For saved retrieval, runtime, and judge comparisons, use
 `python scripts/build_evaluation_report.py RUN_A [RUN_B] --output-dir REPORT_DIR`
-to inspect saved results offline. The report accepts run directories or exact
-manifest paths. Prepared retrieval uses the selected storage manifest to verify
+after collection writes the manifests. That command accepts run directories or
+exact manifest paths. Prepared retrieval uses the selected storage manifest to verify
 reviewed relevance labels. Paired deltas also require matching verified local
 embedder content. [Offline fixture and archive recipes](docs/full_evaluation_report_runbook.md)
 

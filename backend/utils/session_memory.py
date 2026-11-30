@@ -72,6 +72,19 @@ def build_extractive_summary(
     return compress_text(summary, max_chars)
 
 
+def workflow_history(messages: list[Message]) -> list[dict[str, str]]:
+    return [
+        {"role": message.role, "content": message.content}
+        for message in messages[-DEFAULT_RECENT_MESSAGE_LIMIT:]
+    ]
+
+
+def summarize_older_messages(messages: list[Message], prompt: str) -> str:
+    if not is_context_dependent_turn(prompt):
+        return ""
+    return build_extractive_summary(messages[:-DEFAULT_RECENT_MESSAGE_LIMIT])
+
+
 _MISSING = object()
 
 

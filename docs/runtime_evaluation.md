@@ -21,6 +21,10 @@ saved-input judge suite. The specialized executors collect run artifacts. The
 offline report command reads one or two explicit runs and projects their stored
 results without dispatch or rescoring.
 
+The scripted learner suite adds finalized-response and artifact checks to the
+native runtime scorer. Its report identifies task and turn coverage, response
+origin, evidence population, and collection status. [Learner task review](../backend/evaluation/cases/tasks/tasks_review.md)
+
 ## Components
 
 | Component | Responsibility |
@@ -32,7 +36,8 @@ results without dispatch or rescoring.
 | `backend/evaluation/evaluation_reporting.py` | Run registration, fingerprints, and runtime usage accounting. |
 | `scripts/evaluate_retrieval_pipeline.py` | Retrieval executor and relevance-review command. |
 | `scripts/evaluate_runtime_workflow.py` | Offline, controlled live, and saved-input judge execution. |
-| `scripts/evaluate.py` | Ordinary run command for both specialized executors. |
+| `backend/evaluation/learner_tasks.py` and `task_benchmark.py` | Draft learner rubric, conditional episodes, scripted observations and saved-only reread. |
+| `scripts/evaluate.py` | Entry point for retrieval, runtime and scripted learner suites. |
 | `scripts/build_evaluation_report.py` | Offline JSON and Markdown for one saved run or an explicit comparison. |
 
 The authoritative contracts are
@@ -141,6 +146,32 @@ Both executors allocate unique run directories under `data/evaluation/runs`
 when `--output-dir` is omitted. The runner commits a completed manifest after
 writing canonical result files. Explicit output directories work with the
 report command. Use a fresh directory for each new collection.
+
+### Scripted learner tasks
+
+```bash
+python scripts/evaluate.py tasks --output-dir data/evaluation/learner-scripted
+python scripts/evaluate.py tasks --read-run data/evaluation/learner-scripted
+```
+
+The first command claims a fresh output directory, checkpoints each completed
+turn, and registers the run after writing `task_observations.json` and
+`task_summary.json`. A failed submit leaves completed turns in
+`partial_task_run.json`. The second command accepts an explicit run directory and
+reads its canonical observations or checkpoint. It rechecks branch bindings and
+scoring without execution or writes. Registered runs require both canonical
+files to match their manifest digests and the summary to reproduce. Partial
+and collected-but-unregistered runs remain readable without registration.
+Learner fallback cases distinguish verified empty lookup results from completed
+lookups with reviewed unrelated or insufficient evidence. This learner rubric
+uses the observed tool execution and, for nonempty results, a separate
+relevance assessment. The historical runtime scenario rubric is unchanged.
+When a task requires a new web result, the same successful domain-qualified
+Researcher call must contain the matching captured result. Response evidence
+admission is checked separately. Follow-ups can use evidence from an earlier turn.
+Scripted and injected-fault runs carry distinct evidence populations and use this
+explicit reader. The saved retrieval, runtime and judge comparison format is
+unchanged. [Offline verification recipe](full_evaluation_report_runbook.md#scripted-learner-tasks)
 
 Default retrieval baseline:
 

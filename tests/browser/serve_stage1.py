@@ -14,6 +14,7 @@ from app.app import app
 from app.strings import QUICK_ACTIONS
 from backend.configs.enums import WorkflowEventType
 from backend.utils.chat_limits import ChatCooldownExceeded, ChatLimitService
+from backend.utils.session_memory import summarize_older_messages
 from backend.workflows import learner_reflex
 from backend.workflows.learner_reflex import WorkflowEvent
 from backend.workflows.presentation import (
@@ -90,7 +91,12 @@ class Memory:
         return SessionSnapshot.model_validate(deepcopy(snapshot)) if snapshot else None
 
     def get_prompt_summary(self, session_id, latest_user_message):
-        return ""
+        snapshot = self.get(session_id)
+        return (
+            summarize_older_messages(snapshot.messages, latest_user_message)
+            if snapshot
+            else ""
+        )
 
     def replace_snapshot(self, snapshot):
         stored = snapshot.model_dump()
@@ -357,10 +363,93 @@ async def practice_events(prompt, context):
 
 
 class Workflow:
-    def __init__(self, admission):
+    def __init__(self, admission, memory):
         self.admission = admission
+        self.memory = memory
+        self.episode = []
+        self.episode_progress = {}
+        if task_run_path := os.environ.get("PRACTICE_TASK_RUN"):
+            from backend.evaluation.task_benchmark import (
+                OBSERVATIONS,
+                TaskRun,
+                read_task_run,
+            )
+
+            folder = Path(task_run_path)
+            summary = read_task_run(folder)
+            if (
+                not summary["registered"]
+                or summary["evidence_population"] != "scripted_benchmark"
+            ):
+                raise ValueError(
+                    "Browser task fixture requires a registered scripted benchmark"
+                )
+            run = TaskRun.model_validate_json((folder / OBSERVATIONS).read_bytes())
+            self.episode = [
+                item
+                for item in run.observations
+                if item.submission.task_id == "explain-to-map"
+            ]
+            if len(self.episode) != 3:
+                raise ValueError(
+                    "Browser task fixture requires three explain-to-map observations"
+                )
+
+    async def episode_events(self, prompt, kwargs):
+        session_id = kwargs["session_id"]
+        position = self.episode_progress.get(session_id, 0)
+        if position >= len(self.episode):
+            raise ValueError("Browser task fixture already delivered the episode")
+        item = self.episode[position]
+        submitted = item.submission
+        if (
+            prompt != submitted.input.user_message
+            or kwargs["message_history"] != submitted.input.message_history
+            or kwargs["session_summary"] != submitted.input.session_summary
+        ):
+            raise ValueError("Browser task input differs from the scripted episode")
+        if position:
+            snapshot = self.memory.get(session_id)
+            if snapshot is None or (
+                submitted.source_response_id is not None
+                and submitted.source_response_id
+                not in {msg.response_id for msg in snapshot.messages}
+            ):
+                raise ValueError("Browser task lacks the prior finalized response")
+            if (
+                submitted.source_artifact_id is not None
+                and submitted.source_artifact_id
+                not in {artifact.artifact_id for artifact in snapshot.artifacts}
+            ):
+                raise ValueError("Browser task lacks the prior delivered map")
+        self.episode_progress[session_id] = position + 1
+        if item.response:
+            yield WorkflowEvent(
+                WorkflowEventType.RESPONSE,
+                {
+                    "agent": item.response.agent,
+                    "content": item.response.content,
+                    "response_id": item.response.response_id,
+                    "evidence": item.response.evidence,
+                },
+            )
+        if item.artifact:
+            payload = item.artifact.model_dump(
+                exclude={"session_id", "turn_id", "timestamp"}
+            )
+            yield WorkflowEvent(
+                WorkflowEventType.VISUALIZATION, {"artifacts": [payload]}
+            )
+        yield WorkflowEvent(
+            WorkflowEventType.COMPLETE,
+            {"outcome": "graph" if item.artifact else "answer"},
+        )
 
     async def stream_with_tokens(self, user_message, **kwargs):
+        if self.episode:
+            async for event in self.episode_events(user_message, kwargs):
+                yield event
+            return
         if user_message in PRACTICE_SCENARIOS:
             async for event in practice_events(user_message, kwargs["turn_context"]):
                 yield event
@@ -541,9 +630,14 @@ class Workflow:
 
 
 def create_app():
+    if os.environ.get("PRACTICE_TASK_RUN"):
+        # The task rehearsal uses an existing compiled frontend and local assets.
+        from reflex.environment import environment
+
+        environment.REFLEX_SKIP_COMPILE.set(True)
     memory = Memory()
     admission = Admission()
-    workflow = Workflow(admission)
+    workflow = Workflow(admission, memory)
     patch.object(state, "get_session_memory_store", return_value=memory).start()
     patch.object(
         state, "get_quick_action_cache", return_value=QuickActionCache()

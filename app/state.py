@@ -16,7 +16,6 @@ from app.strings import AGENT_DESCRIPTIONS, QUICK_ACTION_CACHE_POLICIES, QUICK_A
 from backend.configs.chat_limits import ChatLimitsSettings
 from backend.configs.constants import (
     CACHED_TOKENS_REPLAY_LATENCY,
-    DEFAULT_RECENT_MESSAGE_LIMIT,
     RECURSION_LIMIT,
 )
 from backend.configs.enums import WorkflowEventType
@@ -32,7 +31,7 @@ from backend.utils.chat_limits import (
 )
 from backend.utils.chat_observations import SubmitObservation, observe_admission
 from backend.utils.helpers import logger
-from backend.utils.session_memory import get_session_memory_store
+from backend.utils.session_memory import get_session_memory_store, workflow_history
 from backend.workflows.learner_reflex import get_workflow, resolve_response_evidence
 from backend.workflows.presentation import (
     MAX_RECENT_MAPS,
@@ -1022,10 +1021,7 @@ class AppState(rx.State):
                 known_empty = (
                     self._hydrated_session_id == session_id and not self.messages
                 )
-                message_history = [
-                    {"role": msg.role, "content": msg.content}
-                    for msg in self.messages[-DEFAULT_RECENT_MESSAGE_LIMIT:]
-                ]
+                message_history = workflow_history(self.messages)
             policy = (
                 _get_quick_action_cache_policy(user_message) if known_empty else None
             )

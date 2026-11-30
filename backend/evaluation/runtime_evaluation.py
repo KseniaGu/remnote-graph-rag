@@ -486,7 +486,7 @@ class RuntimeRecord(StrictModel):
     scenario_version: int
     run_id: str
     repetition: int = 1
-    source_mode: Literal["offline_trace", "controlled_live"]
+    source_mode: Literal["offline_trace", "controlled_live", "scripted"]
     trace_id: str | None = None
     trace_status: str = "unknown"
     input: ScenarioInput
@@ -555,7 +555,7 @@ class RuntimeCaseResult(StrictModel):
     scenario_version: int
     run_id: str
     repetition: int
-    source_mode: Literal["offline_trace", "controlled_live"]
+    source_mode: Literal["offline_trace", "controlled_live", "scripted"]
     trace_id: str | None = None
     passed: bool
     checks: list[CheckResult]

@@ -53,6 +53,38 @@ The matching embedder fixture uses identical files at different paths. The
 other fixture arms cover mismatched and missing storage or embedder identities.
 Fixture scores demonstrate the reporting contract.
 
+### Scripted learner tasks
+
+Use the installed locked environment in a source-only checkout without `.env`.
+Keep the observation bundle and test directories under ignored evaluation
+storage or a private temporary directory. A run directory must be fresh.
+
+```bash
+ROOT="$PWD"
+TASK_EVIDENCE=$(mktemp -d)
+export PYTHONPATH="$ROOT/tests/offline_guard:$ROOT"
+export OFFLINE_REPOSITORY_ROOT="$ROOT" OFFLINE_NETWORK_LOG="$TASK_EVIDENCE/network.log"
+export PYTHON_DOTENV_DISABLED=1 LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+python scripts/evaluate.py tasks --output-dir "$TASK_EVIDENCE/scripted" > "$TASK_EVIDENCE/collected.json"
+python scripts/evaluate.py tasks --read-run "$TASK_EVIDENCE/scripted" > "$TASK_EVIDENCE/reread.json"
+cmp "$TASK_EVIDENCE/collected.json" "$TASK_EVIDENCE/reread.json"
+test ! -e "$OFFLINE_NETWORK_LOG"
+python scripts/check_offline.py -p no:cacheprovider tests/test_learner_tasks.py
+uv lock --offline --check
+```
+
+The full scripted run plans 12 tasks and 20 submits across eight standalone
+turns and four episodes. Compare the saved population and planned/scored counts
+before interpreting any verdict. The dedicated tests inject faults separately
+and replay the partial checkpoint and synthetic request ledger. Learner fallback
+checks preserve separate observations for verified zero results and reviewed
+inadequate results after a successful lookup. Newly required web evidence is
+checked against the captured result of the qualified Researcher call and the
+delivered response. A registered reread verifies persisted observation and
+summary digests as well as deterministic summary regeneration. The browser
+episode uses the saved artifact and a loopback-only fixture. [Task and branch review](../backend/evaluation/cases/tasks/tasks_review.md) · [Browser recipe](../tests/browser/README.md#learner-task-map-episode)
+
 ## Prepared retrieval
 
 Use an existing prepared directory and local embedder. Reference validation can

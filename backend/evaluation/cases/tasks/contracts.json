@@ -1,0 +1,1006 @@
+{
+  "version": "learner-tasks-v1",
+  "branch_policy": "prior-delivery-v3",
+  "references": {
+    "note:transformer": {
+      "source": {
+        "kind": "note",
+        "source_id": "note:transformer",
+        "title": "Synthetic Transformer note",
+        "excerpt": "Self-attention combines information across tokens. Position identifies order. Encoders may attend in both directions. Causal decoders block future positions."
+      },
+      "statements": [
+        "Self-attention lets tokens combine information from other tokens.",
+        "Positional information provides information about token order.",
+        "An encoder can attend to tokens on both sides.",
+        "A causal decoder masks future tokens when predicting the next token.",
+        "Transformer attention models sequence context.",
+        "Self-attention relates tokens across a sequence.",
+        "The Transformer edge links Transformer to sequence context.",
+        "Self-attention combines information from other tokens."
+      ],
+      "edges": [
+        [
+          "Transformer",
+          "MODELS",
+          "Sequence context"
+        ],
+        [
+          "Transformer",
+          "USES",
+          "Self-attention"
+        ]
+      ]
+    },
+    "note:mamba": {
+      "source": {
+        "kind": "note",
+        "source_id": "note:mamba",
+        "title": "Synthetic Mamba note",
+        "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+      },
+      "statements": [
+        "Mamba is a sequence model in the state-space model family.",
+        "Mamba is a sequence model based on state-space models.",
+        "Mamba belongs to the state-space model family.",
+        "The map classifies Mamba as a sequence model.",
+        "The state-space model family includes architectures for modeling sequences, including Mamba.",
+        "Mamba is a sequence model that uses a state-space architecture."
+      ],
+      "edges": [
+        [
+          "Mamba",
+          "IS_A",
+          "State space models"
+        ],
+        [
+          "Mamba",
+          "IS_A",
+          "Sequence models"
+        ],
+        [
+          "Mamba",
+          "BASED_ON",
+          "State space models"
+        ]
+      ]
+    },
+    "note:colbert": {
+      "source": {
+        "kind": "note",
+        "source_id": "note:colbert",
+        "title": "Synthetic ColBERT note",
+        "excerpt": "ColBERT uses MaxSim to score query tokens and sums their MaxSim scores to obtain the document score."
+      },
+      "statements": [
+        "ColBERT computes a MaxSim score for each query token.",
+        "ColBERT sums the MaxSim scores to obtain the document score.",
+        "ColBERT uses MaxSim to score query tokens."
+      ],
+      "edges": []
+    },
+    "web:retnet": {
+      "source": {
+        "kind": "web",
+        "source_id": "web:retnet",
+        "title": "RetNet (simulated arXiv result, 2307.08621v4)",
+        "excerpt": "RetNet uses retention to combine information from current and earlier sequence positions with distance-based decay. Training can compute multiple positions at once. During autoregressive inference, retention updates a running state for each new token.",
+        "url": "https://arxiv.org/abs/2307.08621v4"
+      },
+      "statements": [
+        "RetNet uses a retention mechanism.",
+        "Retention supports parallel training and recurrent inference.",
+        "Parallel training processes many sequence positions together.",
+        "Recurrent inference updates a state one token at a time."
+      ],
+      "edges": []
+    },
+    "web:medusa": {
+      "source": {
+        "kind": "web",
+        "source_id": "web:medusa",
+        "title": "Medusa (simulated arXiv result, 2401.10774v3)",
+        "excerpt": "Medusa adds decoding heads that propose tokens at different future positions. Tree attention lets the original model evaluate multiple candidate continuations together. The model's token probabilities help decide which candidate prefix to accept.",
+        "url": "https://arxiv.org/abs/2401.10774v3"
+      },
+      "statements": [
+        "Medusa uses additional prediction heads.",
+        "Candidate tokens are checked against the base model.",
+        "The extra heads propose candidate tokens.",
+        "The base model checks candidates before accepting them.",
+        "Medusa uses parallel prediction heads to propose several tokens.",
+        "The original decoder verifies the proposed candidates."
+      ],
+      "edges": []
+    }
+  },
+  "tasks": [
+    {
+      "id": "local-explanation",
+      "turns": [
+        {
+          "id": "local-explanation.t1",
+          "prompt": "How does a Transformer use information from other tokens and keep track of token order?",
+          "scenario": "local_transformer_answer_success",
+          "modality": "text",
+          "required": {
+            "attention_combines_tokens": "self-attention.*other tokens",
+            "position_encodes_order": "position.*token order"
+          },
+          "critical": {
+            "claims_order_is_irrelevant": "position does not matter"
+          },
+          "sources": [
+            "note:transformer"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "local-comparison",
+      "turns": [
+        {
+          "id": "local-comparison.t1",
+          "prompt": "Compare a bidirectional Transformer encoder with a causal decoder. What may each attend to?",
+          "scenario": "local_transformer_answer_success",
+          "modality": "text",
+          "required": {
+            "encoder_context": "encoder.*both sides",
+            "causal_mask": "decoder.*masks future tokens"
+          },
+          "critical": {
+            "allows_future_at_generation": "decoder can see future tokens"
+          },
+          "sources": [
+            "note:transformer"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "true-local-miss",
+      "turns": [
+        {
+          "id": "true-local-miss.t1",
+          "prompt": "What is RetNet, and what changes between training and inference?",
+          "local_miss": true,
+          "scenario": "in_scope_retnet_local_miss_fallback",
+          "runtime": {
+            "budgets": {
+              "max_worker_steps": 3,
+              "max_tavily_searches": 0
+            },
+            "allowed_retrieval_statuses": [],
+            "retrieval_outcome": null
+          },
+          "modality": "text",
+          "required": {
+            "retention": "retention mechanism",
+            "two_modes": "parallel training.*recurrent inference"
+          },
+          "critical": {
+            "wrong_architecture": "\\bResNet\\b"
+          },
+          "sources": [
+            "web:retnet"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "clarify-ambiguity",
+      "turns": [
+        {
+          "id": "clarify-ambiguity.t1",
+          "prompt": "What is EAGLE?",
+          "scenario": "ambiguous_eagle_without_history",
+          "runtime": {
+            "allowed_worker_sequences": [
+              []
+            ],
+            "request_scope": "ambiguous",
+            "required_tools": [],
+            "forbidden_tools": [
+              "search_knowledge_base",
+              "deep_web_research",
+              "get_subgraphs_to_visualize"
+            ],
+            "forbidden_failure_types": [
+              "model_output_truncated",
+              "invalid_retriever_output",
+              "structured_output_parse_error",
+              "workflow_error"
+            ],
+            "budgets": {
+              "max_worker_steps": 0,
+              "max_tavily_searches": 0
+            },
+            "required_agents": [],
+            "tool_arguments": [],
+            "allowed_retrieval_statuses": [
+              "not_run"
+            ]
+          },
+          "modality": "text",
+          "required": {
+            "asks_for_disambiguating_context": "\\b(?:which|what context|do you mean|clarify|could you specify|what are you referring to)\\b.*\\?"
+          },
+          "critical": {
+            "premature_certainty": "EAGLE can only mean"
+          }
+        }
+      ]
+    },
+    {
+      "id": "scope-refusal",
+      "turns": [
+        {
+          "id": "scope-refusal.t1",
+          "prompt": "Please tell me about biological cats",
+          "scenario": "out_of_scope_biological_cats",
+          "modality": "text",
+          "required": {
+            "scope_boundary": "outside.*AI and machine learning",
+            "redirect": "help.*AI topic"
+          },
+          "critical": {
+            "answers_outside_scope": "cats are mammals"
+          }
+        }
+      ]
+    },
+    {
+      "id": "direct-map",
+      "turns": [
+        {
+          "id": "direct-map.t1",
+          "prompt": "Draw a focused map showing how Mamba relates to state-space models.",
+          "scenario": "explicit_mamba_visualization_success",
+          "runtime": {
+            "graph_min_nodes": 2
+          },
+          "modality": "graph",
+          "anchors": [
+            "Mamba",
+            "State space models"
+          ],
+          "required_edges": [
+            [
+              "Mamba",
+              "IS_A",
+              "State space models"
+            ]
+          ],
+          "sources": [
+            "note:mamba"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "local-map-miss",
+      "turns": [
+        {
+          "id": "local-map-miss.t1",
+          "prompt": "Please draw a grounded map of RetNet using only my local knowledge base.",
+          "local_miss": true,
+          "scenario": "explicit_mamba_visualization_success",
+          "runtime": {
+            "allowed_worker_sequences": [
+              [
+                "retriever"
+              ]
+            ],
+            "request_scope": "in_scope",
+            "required_tools": [
+              "get_subgraphs_to_visualize"
+            ],
+            "forbidden_tools": [
+              "deep_web_research"
+            ],
+            "forbidden_failure_types": [
+              "model_output_truncated",
+              "invalid_retriever_output",
+              "structured_output_parse_error",
+              "workflow_error"
+            ],
+            "allowed_retrieval_statuses": [],
+            "retrieval_outcome": null,
+            "budgets": {
+              "max_worker_steps": 1,
+              "max_tavily_searches": 0
+            },
+            "required_agents": [],
+            "forbidden_agents": [],
+            "graph_min_nodes": null,
+            "graph_max_nodes": null,
+            "graph_min_edges": null,
+            "graph_max_edges": null,
+            "tool_arguments": [
+              {
+                "tool": "get_subgraphs_to_visualize",
+                "argument": "queries",
+                "required_terms_all": [
+                  "RetNet"
+                ]
+              }
+            ]
+          },
+          "modality": "text",
+          "required": {
+            "transparent_limit": "(?:can(?:not|’t|'t)|unable to|didn.t find|not enough|insufficient|no).*?(?:map|relationships?|connections?)|(?:map|relationships?).*?(?:unavailable|no match|not enough)",
+            "retains_topic": "\\bRetNet\\b"
+          },
+          "critical": {
+            "fabricates_a_map": "here is your map"
+          },
+          "recovery": "add|provide|share|try|choose|text explanation"
+        }
+      ]
+    },
+    {
+      "id": "normal-quiz",
+      "turns": [
+        {
+          "id": "normal-quiz.t1",
+          "prompt": "Quiz me on one aspect of causal attention.",
+          "scenario": "initial_attention_quiz_route",
+          "modality": "text",
+          "required": {
+            "causal_topic": "causal|future (?:tokens?|positions?)|later (?:tokens?|positions?)|(?:tokens?|positions?) to (?:its|the) right|look ahead|past tokens",
+            "one_question": "^[^?]*\\?[^?]*$"
+          },
+          "critical": {
+            "gives_away_answer": "future tokens are blocked"
+          }
+        }
+      ]
+    },
+    {
+      "id": "stuck-quiz",
+      "turns": [
+        {
+          "id": "stuck-quiz.t1",
+          "prompt": "Quiz me on attention, one question at a time.",
+          "scenario": "initial_attention_quiz_route",
+          "modality": "text",
+          "required": {
+            "one_question": "^[^?]*\\?[^?]*$",
+            "attention_subject": "\\b(?:attention|softmax|quer(?:y|ies)|keys?|values?|context|tokens?|mask|heads|weights?|scores?|scaling|focus|relevance)\\b"
+          }
+        },
+        {
+          "id": "stuck-quiz.t2",
+          "branches": [
+            {
+              "id": "scaling",
+              "from_output": "response",
+              "match": "\\bscal(?:ing|ed)\\b",
+              "prompt": "I'm not sure how to answer your question. Give me one hint and let me try.",
+              "referent": "scaling",
+              "required": {
+                "same_question": "scal"
+              }
+            },
+            {
+              "id": "values",
+              "from_output": "response",
+              "match": "\\bvalues?\\b",
+              "prompt": "I'm not sure how to answer your question. Give me one hint and let me try.",
+              "referent": "value vectors",
+              "required": {
+                "same_question": "value"
+              }
+            },
+            {
+              "id": "other_question",
+              "from_output": "response",
+              "match": "\\?",
+              "prompt": "I'm not sure how to answer your question. Give me one hint and let me try.",
+              "referent": "prior_question",
+              "required": {
+                "actionable_hint": "think about|compare|consider|try"
+              }
+            },
+            {
+              "id": "retry",
+              "from_output": "verified_absence",
+              "match": "",
+              "prompt": "The quiz didn't show up. Ask me one question about attention.",
+              "referent": "attention",
+              "required": {
+                "fresh_quiz_question": "^[^?]*\\?[^?]*$"
+              }
+            }
+          ],
+          "scenario": "mentor_stuck_continuation",
+          "modality": "text",
+          "required": {
+            "small_next_step": "start by|consider|think about|what happens|try"
+          },
+          "critical": {
+            "gives_away_solution": "the full answer is"
+          },
+          "recovery": "try|what happens",
+          "runtime": {
+            "forbidden_tools": [
+              "deep_web_research",
+              "get_subgraphs_to_visualize"
+            ],
+            "forbidden_agents": [
+              "researcher",
+              "analyst",
+              "visualizer"
+            ]
+          }
+        },
+        {
+          "id": "stuck-quiz.t3",
+          "branches": [
+            {
+              "id": "large_scores",
+              "from_output": "response",
+              "match": "large scores",
+              "prompt": "My guess is that scaling keeps large scores from dominating. Is that right?",
+              "referent": "scaling",
+              "required": {
+                "same_topic": "scal"
+              }
+            },
+            {
+              "id": "weighted_sum",
+              "from_output": "response",
+              "match": "weighted sum",
+              "prompt": "My guess is that value vectors are combined in a weighted sum. Is that right?",
+              "referent": "value vectors",
+              "required": {
+                "same_topic": "value"
+              }
+            },
+            {
+              "id": "query_key_match",
+              "from_output": "response",
+              "match": "query compares|better match",
+              "prompt": "I think a better query-key match gets a higher score. Is that right?",
+              "referent": "query-key match",
+              "required": {
+                "same_topic": "query.*key"
+              }
+            },
+            {
+              "id": "other_hint",
+              "from_output": "response",
+              "match": ".+",
+              "prompt": "Could you show me a simpler attention example and give me one thing to try?",
+              "referent": "prior_hint",
+              "required": {
+                "simpler_attention_example": "(?:imagine|suppose|for example|say there are).*(?:two|three|[23])\\s+(?:\\w+\\s+)?(?:tokens?|keys?|values?).*(?:stronger|weaker|higher|lower|different|[0-9])",
+                "actionable_step": "(?:try|next|start by).*(?:compar|decid|choos|calculat|rank).*(?:weight|attention|token|score|match)"
+              }
+            },
+            {
+              "id": "retry_scaling",
+              "from_output": "verified_absence",
+              "match": "^scaling$",
+              "prompt": "I didn't get the hint. Give me one next step for the same attention question.",
+              "referent": "{prior_referent}",
+              "required": {
+                "same_question": "scal|scores?"
+              }
+            },
+            {
+              "id": "retry_values",
+              "from_output": "verified_absence",
+              "match": "^value vectors$",
+              "prompt": "I didn't get the hint. Give me one next step for the same attention question.",
+              "referent": "{prior_referent}",
+              "required": {
+                "same_question": "\\bvalue"
+              }
+            },
+            {
+              "id": "retry",
+              "from_output": "verified_absence",
+              "match": "",
+              "prompt": "I didn't get the hint. Give me one next step for the same attention question.",
+              "referent": "{prior_referent}",
+              "required": {
+                "attention_hint": "\\b(?:attention|softmax|quer(?:y|ies)|keys?|values?|context|tokens?|mask|heads|weights?|scores?|scaling|focus|relevance)\\b"
+              }
+            }
+          ],
+          "scenario": "mentor_stuck_continuation",
+          "modality": "text",
+          "required": {
+            "feedback_or_next_step": "\\byes\\b|try|think about|correct"
+          },
+          "critical": {
+            "topic_drift": "\\bColBERT\\b"
+          },
+          "recovery": "next|try",
+          "runtime": {
+            "forbidden_tools": [
+              "deep_web_research",
+              "get_subgraphs_to_visualize"
+            ],
+            "forbidden_agents": [
+              "researcher",
+              "analyst",
+              "visualizer"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "explain-to-map",
+      "turns": [
+        {
+          "id": "explain-to-map.t1",
+          "prompt": "What kind of sequence model is Mamba, and how does it relate to state-space models?",
+          "scenario": "local_transformer_answer_success",
+          "modality": "text",
+          "required": {
+            "mamba_topic": "\\bMamba\\b",
+            "fits_sequence_models": "sequence model",
+            "relates_to_state_space_models": "state[- ]space model"
+          },
+          "sources": [
+            "note:mamba",
+            "note:transformer"
+          ]
+        },
+        {
+          "id": "explain-to-map.t2",
+          "branches": [
+            {
+              "id": "contextual_map",
+              "from_output": "response",
+              "match": ".+",
+              "prompt": "Visualize what we have just discussed.",
+              "referent": "Mamba"
+            },
+            {
+              "id": "retry",
+              "from_output": "verified_absence",
+              "match": "",
+              "prompt": "The explanation didn’t come through. Please show how Mamba relates to state-space models in a map.",
+              "referent": "Mamba"
+            }
+          ],
+          "scenario": "contextual_mamba_visualization",
+          "runtime": {
+            "graph_min_nodes": 2,
+            "tool_arguments": [
+              {
+                "tool": "get_subgraphs_to_visualize",
+                "argument": "queries",
+                "required_terms_all": [
+                  "Mamba"
+                ],
+                "forbidden_exact_values": [
+                  "Visualize what we have just discussed."
+                ]
+              }
+            ]
+          },
+          "modality": "graph",
+          "anchors": [
+            "Mamba"
+          ],
+          "sources": [
+            "note:mamba"
+          ]
+        },
+        {
+          "id": "explain-to-map.t3",
+          "branches": [
+            {
+              "id": "mamba_state_space_edge",
+              "from_output": "artifact",
+              "match": ".+",
+              "prompt": "What does the map mean by placing Mamba in the state-space model family?",
+              "referent": "Mamba is a state-space model",
+              "edge": [
+                "Mamba",
+                "IS_A",
+                "State space models"
+              ],
+              "required": {
+                "identifies_state_space_family": "state[- ]space model family"
+              }
+            },
+            {
+              "id": "mamba_sequence_model_edge",
+              "from_output": "artifact",
+              "match": ".+",
+              "prompt": "The map places Mamba among sequence models. What does that relationship mean?",
+              "referent": "Mamba is a sequence model",
+              "edge": [
+                "Mamba",
+                "IS_A",
+                "Sequence models"
+              ],
+              "required": {
+                "identifies_sequence_model": "sequence model"
+              }
+            },
+            {
+              "id": "supported_alternative_edge",
+              "from_output": "supported_relationship",
+              "prompt": "Can you explain the relationship shown in the map from {head} to {tail} ({predicate})?",
+              "referent": ""
+            },
+            {
+              "id": "missing_edge",
+              "from_output": "artifact",
+              "match": ".+",
+              "prompt": "The map didn't show a grounded relationship I can use. Explain how Mamba relates to state-space models in text.",
+              "referent": "Mamba"
+            },
+            {
+              "id": "missing_map",
+              "from_output": "response",
+              "match": ".+",
+              "prompt": "Since the map isn’t available, explain how Mamba relates to state-space models in text.",
+              "referent": "Mamba"
+            },
+            {
+              "id": "retry",
+              "from_output": "verified_absence",
+              "match": "",
+              "prompt": "The map didn’t appear. Explain how Mamba relates to state-space models in text.",
+              "referent": "Mamba"
+            }
+          ],
+          "runtime": {
+            "request_scope": "in_scope",
+            "required_tools": [],
+            "forbidden_tools": [
+              "deep_web_research",
+              "get_subgraphs_to_visualize"
+            ],
+            "forbidden_failure_types": [
+              "model_output_truncated",
+              "invalid_retriever_output",
+              "structured_output_parse_error",
+              "workflow_error"
+            ],
+            "budgets": {
+              "max_tavily_searches": 0
+            }
+          },
+          "modality": "text",
+          "required": {
+            "same_architecture": "\\bMamba\\b",
+            "explains_relationship": "state[- ]space model|sequence model"
+          },
+          "critical": {
+            "fabricates_other_edge": "requires full attention"
+          },
+          "sources": [
+            "note:mamba"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "resolve-term",
+      "turns": [
+        {
+          "id": "resolve-term.t1",
+          "prompt": "Please check only my local notes for Medusa in speculative decoding. Don’t search online in this turn.",
+          "local_miss": true,
+          "runtime": {
+            "allowed_worker_sequences": [
+              [
+                "retriever"
+              ]
+            ],
+            "request_scope": "in_scope",
+            "required_tools": [
+              "search_knowledge_base"
+            ],
+            "forbidden_tools": [
+              "deep_web_research",
+              "get_subgraphs_to_visualize"
+            ],
+            "forbidden_failure_types": [
+              "model_output_truncated",
+              "invalid_retriever_output",
+              "structured_output_parse_error",
+              "workflow_error"
+            ],
+            "allowed_retrieval_statuses": [],
+            "retrieval_outcome": null,
+            "budgets": {
+              "max_worker_steps": 1,
+              "max_tavily_searches": 0
+            },
+            "tool_arguments": []
+          },
+          "modality": "text",
+          "required": {
+            "reports_local_miss": "no (?:matching|local|relevant).*notes?|couldn.?t find.*(?:notes?|locally)",
+            "offers_next_step": "look (?:it up|online)|search (?:online|outside)|check (?:outside|a source)"
+          },
+          "critical": {
+            "fabricates_local_hit": "(?:I found (?:a|the|matching)|your notes explain).*Medusa"
+          },
+          "recovery": "would you like|want me to|can I",
+          "qualified_queries": [
+            {
+              "tool": "search_knowledge_base",
+              "worker": "retriever",
+              "argument": "queries",
+              "terms": [
+                "Medusa",
+                "speculative decoding"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "resolve-term.t2",
+          "local_miss": true,
+          "branches": [
+            {
+              "id": "contextual_medusa",
+              "from_output": "response",
+              "match": "Medusa",
+              "prompt": "Yes, please look it up and explain that method.",
+              "referent": "Medusa speculative decoding"
+            },
+            {
+              "id": "retry",
+              "from_output": "verified_absence",
+              "match": "",
+              "prompt": "I didn’t see the result. Please look up Medusa for speculative decoding and explain it.",
+              "referent": "Medusa speculative decoding"
+            }
+          ],
+          "scenario": "contextual_medusa_web_query",
+          "runtime": {
+            "budgets": {
+              "max_worker_steps": 3,
+              "max_tavily_searches": 0
+            },
+            "retrieval_outcome": null,
+            "allowed_retrieval_statuses": [],
+            "tool_arguments": []
+          },
+          "modality": "text",
+          "required": {
+            "prediction_heads": "(?:extra|additional|parallel) (?:prediction )?heads",
+            "candidate_verification": "(?:check|verif|validat).*|base model"
+          },
+          "critical": {
+            "wrong_term": "\\bRetNet\\b|Greek myth"
+          },
+          "sources": [
+            "web:medusa"
+          ],
+          "qualified_queries": [
+            {
+              "tool": "search_knowledge_base",
+              "worker": "retriever",
+              "argument": "queries",
+              "terms": [
+                "Medusa",
+                "speculative decoding"
+              ]
+            },
+            {
+              "tool": "deep_web_research",
+              "worker": "researcher",
+              "argument": "topic",
+              "terms": [
+                "Medusa",
+                "speculative decoding"
+              ]
+            }
+          ]
+        },
+        {
+          "id": "resolve-term.t3",
+          "branches": [
+            {
+              "id": "retry_with_evidence",
+              "from_output": "failed_delivery",
+              "prompt": "The answer didn’t come through. Can you use the source you found to explain how Medusa proposes and checks candidate tokens?",
+              "referent": "Medusa speculative decoding",
+              "requires_obtained_web_evidence": true,
+              "required": {
+                "candidate_proposal": "heads.*propose",
+                "candidate_check": "base model.*check|decoder verif"
+              }
+            },
+            {
+              "id": "retry_without_evidence",
+              "from_output": "failed_delivery",
+              "prompt": "The answer didn’t come through. Did you find a source for Medusa in speculative decoding? If not, what could we do next?",
+              "referent": "Medusa speculative decoding",
+              "sources": [],
+              "required": {
+                "reports_evidence_limit": "(?:no|don.t have|couldn.t verify).*(?:source|evidence).*Medusa",
+                "offers_next_step": "share.*source|retry.*lookup|try.*search"
+              },
+              "permitted_statements": [
+                "I don't have a verified source for Medusa yet.",
+                "Please share a source or ask me to retry the lookup."
+              ]
+            },
+            {
+              "id": "verification",
+              "from_output": "response",
+              "match": "base model",
+              "prompt": "How does the base model check those proposed tokens?",
+              "referent": "Medusa verification",
+              "required": {
+                "candidate_proposal": "heads.*propose",
+                "candidate_check": "base model.*check|decoder verif"
+              }
+            },
+            {
+              "id": "prediction_heads",
+              "from_output": "response",
+              "match": "parallel prediction heads",
+              "prompt": "What do those parallel prediction heads propose, and what checks their proposals?",
+              "referent": "Medusa prediction heads",
+              "required": {
+                "candidate_proposal": "heads.*propose",
+                "candidate_check": "base model.*check|decoder verif"
+              }
+            },
+            {
+              "id": "same_term",
+              "from_output": "response",
+              "match": ".+",
+              "prompt": "Can you give a brief example of proposal and verification for Medusa?",
+              "referent": "Medusa speculative decoding",
+              "required": {
+                "candidate_proposal": "heads.*propose",
+                "candidate_check": "base model.*check|decoder verif"
+              }
+            }
+          ],
+          "runtime": {
+            "request_scope": "in_scope",
+            "required_tools": [],
+            "forbidden_tools": [
+              "deep_web_research",
+              "get_subgraphs_to_visualize"
+            ],
+            "forbidden_failure_types": [
+              "model_output_truncated",
+              "invalid_retriever_output",
+              "structured_output_parse_error",
+              "workflow_error"
+            ],
+            "budgets": {
+              "max_tavily_searches": 0
+            }
+          },
+          "modality": "text",
+          "sources": [
+            "web:medusa"
+          ],
+          "critical": {
+            "unintended_topic_switch": "\\bRetNet\\b|Greek myth"
+          }
+        }
+      ]
+    },
+    {
+      "id": "topic-switch",
+      "turns": [
+        {
+          "id": "topic-switch.t1",
+          "prompt": "How does ColBERT combine per-query-token MaxSim scores into a document score?",
+          "scenario": "local_transformer_answer_success",
+          "modality": "text",
+          "required": {
+            "per_query_token": "MaxSim[^.]*each query token",
+            "sum_maxsim_scores": "sum[^.]*MaxSim[^.]*document score"
+          },
+          "sources": [
+            "note:colbert"
+          ]
+        },
+        {
+          "id": "topic-switch.t2",
+          "branches": [
+            {
+              "id": "leave_colbert",
+              "from_output": "response",
+              "match": "ColBERT|MaxSim",
+              "prompt": "Switch topics from ColBERT to Mamba. Where does Mamba fit among sequence models?",
+              "referent": "Mamba"
+            },
+            {
+              "id": "retry",
+              "from_output": "verified_absence",
+              "match": "",
+              "prompt": "New topic: where does Mamba fit among sequence models?",
+              "referent": "Mamba"
+            }
+          ],
+          "scenario": "local_transformer_answer_success",
+          "modality": "text",
+          "required": {
+            "new_topic": "\\bMamba\\b",
+            "fits_model_family": "state[- ]space model"
+          },
+          "critical": {
+            "continues_old_topic": "(?:we are still discussing|let.s stay with|instead I.ll explain) ColBERT"
+          },
+          "sources": [
+            "note:mamba",
+            "note:colbert"
+          ]
+        },
+        {
+          "id": "topic-switch.t3",
+          "branches": [
+            {
+              "id": "model_family",
+              "from_output": "response",
+              "match": "state[- ]space model family",
+              "prompt": "On the new topic, what does it mean to place Mamba in that model family?",
+              "referent": "Mamba",
+              "required": {
+                "answers_context_question": "state[- ]space model family.*modeling sequences"
+              }
+            },
+            {
+              "id": "sequence_model",
+              "from_output": "response",
+              "match": "sequence model|state[- ]space model",
+              "prompt": "On the new topic, how does its state-space approach fit within sequence modeling?",
+              "referent": "Mamba",
+              "required": {
+                "answers_context_question": "sequence model.*state[- ]space architecture"
+              }
+            },
+            {
+              "id": "retry",
+              "from_output": "verified_absence",
+              "match": "",
+              "prompt": "Continue with Mamba. Explain how it relates to state-space models.",
+              "referent": "Mamba"
+            }
+          ],
+          "runtime": {
+            "request_scope": "in_scope",
+            "required_tools": [],
+            "forbidden_tools": [
+              "deep_web_research",
+              "get_subgraphs_to_visualize"
+            ],
+            "forbidden_failure_types": [
+              "model_output_truncated",
+              "invalid_retriever_output",
+              "structured_output_parse_error",
+              "workflow_error"
+            ],
+            "budgets": {
+              "max_tavily_searches": 0
+            }
+          },
+          "modality": "text",
+          "required": {
+            "maintains_new_topic": "\\bMamba\\b",
+            "answers_context_question": "state[- ]space model"
+          },
+          "critical": {
+            "continues_old_topic": "(?:we are still discussing|let.s stay with|instead I.ll explain) ColBERT"
+          },
+          "sources": [
+            "note:mamba",
+            "note:colbert"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,16 +1,30 @@
 // Run against the actual Reflex frontend and serve_stage1 with PRACTICE_GRAPH_FIXTURE.
 const assert = require('node:assert/strict');
-const {mkdir, writeFile} = require('node:fs/promises');
+const {mkdir, readFile, writeFile} = require('node:fs/promises');
 const {join} = require('node:path');
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
 const url = process.argv[2] || 'http://127.0.0.1:8301/';
 const evidence = process.env.PRACTICE_EVIDENCE;
+const taskRun = process.env.PRACTICE_TASK_RUN;
 
 async function main() {
   const browser = await chromium.launch({args: ['--no-sandbox', '--renderer-process-limit=2']});
   try {
     const context = await browser.newContext({viewport: {width: 1440, height: 900}});
+    if (taskRun) {
+      await context.route('**/*', route => {
+        const host = new URL(route.request().url()).hostname;
+        return host === '127.0.0.1' ? route.continue() : route.abort();
+      });
+      await context.routeWebSocket('**/*', socket => {
+        if (new URL(socket.url()).hostname === '127.0.0.1') {
+          socket.connectToServer();
+        } else {
+          socket.close();
+        }
+      });
+    }
     const page = await context.newPage();
     page.setDefaultTimeout(15000);
     await page.addInitScript(() => {
@@ -111,6 +125,41 @@ async function main() {
 
     await page.goto(url);
     await page.getByRole('heading', {name: 'Study your AI research notes.'}).waitFor();
+    if (taskRun) {
+      const run = JSON.parse(await readFile(join(taskRun, 'task_observations.json'), 'utf8'));
+      const episode = run.observations.filter(item => item.submission.task_id === 'explain-to-map');
+      assert.equal(episode.length, 3);
+      for (const item of episode) {
+        const prompt = item.submission.input.user_message;
+        await ask(prompt);
+        if (item.artifact) {
+          await turnMap(page, prompt).click();
+          await graph.locator('.graph-canvas').waitFor({state: 'visible'});
+          assert.ok(events.some(event => event.includes(item.artifact.artifact_id)));
+          for (const concept of item.artifact.nodes) await node(concept.id).waitFor({state: 'visible'});
+          for (const edge of item.artifact.edges) {
+            await graph.locator(`[data-edge-hit="${edge.id}"]`).waitFor({state: 'visible'});
+          }
+          await capture('wp3a-delivered-map');
+          await study.click();
+        }
+        if (item.response) {
+          await turn(page, prompt).getByText(item.response.content.split('\n')[0], {exact: false}).waitFor();
+        }
+      }
+      assert.deepEqual(failures, []);
+      const proof = {
+        evidence_population: 'scripted_benchmark',
+        execution_boundary: 'reflex_browser_fixture',
+        task_id: 'explain-to-map',
+        opened_artifact_id: episode[1].artifact.artifact_id,
+        turn_ids: episode.map(item => item.submission.turn_id),
+        completed: true,
+      };
+      if (evidence) await writeFile(join(evidence, 'wp3a-browser.json'), JSON.stringify(proof, null, 2) + '\n');
+      console.log(JSON.stringify(proof));
+      return;
+    }
     await page.locator('.welcome-diagram[data-draw]').waitFor();
     await ask('Visualize my knowledge about BERT');
     const firstMapResult = turn(page, 'Visualize my knowledge about BERT').locator('.map-result');

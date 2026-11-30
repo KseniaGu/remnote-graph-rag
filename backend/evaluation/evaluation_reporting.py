@@ -16,6 +16,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_EVALUATION_ROOT = ROOT / "data" / "evaluation"
 LIVE_RUNTIME_CHECKPOINT = "partial_runtime_records.jsonl"
+TASK_RUN_CHECKPOINT = "partial_task_run.json"
 REPORT_SCHEMA_VERSION = "graph-rag-evaluation"
 HASHED_RELATIVE_PATHS = (
     "pyproject.toml",
@@ -61,10 +62,13 @@ def register_completed_run(
     invocation: dict[str, Any],
     configuration: dict[str, Any] | None = None,
     metadata: dict[str, Any] | None = None,
+    fixture_inputs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Commits canonical artifacts as one completed run."""
     manifest_path = output_dir / "manifest.json"
-    snapshot = build_evaluation_snapshot(configuration or {})
+    snapshot = build_evaluation_snapshot(
+        configuration or {}, fixture_inputs=fixture_inputs
+    )
     fingerprint = _hash_json(snapshot["fingerprint_input"])
     invocation_key = _hash_json(
         {
@@ -89,7 +93,12 @@ def register_completed_run(
             for path in output_dir.iterdir()
             if path.is_file()
             and path.name
-            not in {LIVE_RUNTIME_CHECKPOINT, "manifest.json", "manifest.json.tmp"}
+            not in {
+                LIVE_RUNTIME_CHECKPOINT,
+                TASK_RUN_CHECKPOINT,
+                "manifest.json",
+                "manifest.json.tmp",
+            }
         ),
     }
     _write_json(manifest_path, manifest)
@@ -131,29 +140,40 @@ def register_failed_run(
     return manifest
 
 
-def build_evaluation_snapshot(configuration: dict[str, Any]) -> dict[str, Any]:
+def build_evaluation_snapshot(
+    configuration: dict[str, Any], *, fixture_inputs: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Builds a stable, secret-free fingerprint input."""
     revision = _git_revision()
     prompt_root = ROOT / "backend" / "llm" / "prompts"
-    storage_manifests = sorted((ROOT / "storage").rglob("*manifest*.json"))
-    from backend.configs.models import get_model_settings
-    from backend.configs.search import KnowledgeGraphSearchSettings
-    from backend.configs.storage import StorageSettings
+    storage_manifests = []
+    application_configuration = {}
+    if fixture_inputs is None:
+        from backend.configs.models import get_model_settings
+        from backend.configs.search import KnowledgeGraphSearchSettings
+        from backend.configs.storage import StorageSettings
 
-    application_configuration = {
-        "models": get_model_settings().model_dump(mode="json", serialize_as_any=True),
-        "search": KnowledgeGraphSearchSettings().model_dump(mode="json"),
-        "storage": StorageSettings().model_dump(mode="json"),
-    }
+        storage_manifests = sorted((ROOT / "storage").rglob("*manifest*.json"))
+        application_configuration = {
+            "models": get_model_settings().model_dump(
+                mode="json", serialize_as_any=True
+            ),
+            "search": KnowledgeGraphSearchSettings().model_dump(mode="json"),
+            "storage": StorageSettings().model_dump(mode="json"),
+        }
     fingerprint_input = {
         "schema_version": REPORT_SCHEMA_VERSION,
         "file_hashes": {
             relative: _hash_file(ROOT / relative)
             for relative in HASHED_RELATIVE_PATHS
+            + (("app/state.py",) if fixture_inputs is not None else ())
             if (ROOT / relative).exists()
         },
         "tree_hashes": {
-            relative: _hash_tree(ROOT / relative)
+            relative: _hash_tree(
+                ROOT / relative,
+                excluded=("configs/models.py",) if fixture_inputs is not None else (),
+            )
             for relative in HASHED_TREE_RELATIVE_PATHS
         },
         "prompt_tree_hash": _hash_tree(prompt_root),
@@ -164,6 +184,8 @@ def build_evaluation_snapshot(configuration: dict[str, Any]) -> dict[str, Any]:
     }
     if "retrieval_inputs" in configuration:
         fingerprint_input["retrieval_inputs"] = configuration["retrieval_inputs"]
+    if fixture_inputs is not None:
+        fingerprint_input["fixture_inputs"] = fixture_inputs
     return {
         "fingerprint_input": fingerprint_input,
         "repository_state": {
@@ -447,14 +469,16 @@ def _git_revision() -> str:
         return "unknown"
 
 
-def _hash_tree(path: Path) -> str:
+def _hash_tree(path: Path, *, excluded: tuple[str, ...] = ()) -> str:
     if not path.exists():
         return "missing"
     digest = hashlib.sha256()
     for item in sorted(
         candidate
         for candidate in path.rglob("*")
-        if candidate.is_file() and _is_identity_file(candidate.relative_to(path))
+        if candidate.is_file()
+        and candidate.relative_to(path).as_posix() not in excluded
+        and _is_identity_file(candidate.relative_to(path))
     ):
         digest.update(str(item.relative_to(path)).encode())
         digest.update(item.read_bytes())

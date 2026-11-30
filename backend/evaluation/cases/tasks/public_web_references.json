@@ -1,0 +1,71 @@
+{
+  "web:retnet": {
+    "arxiv_version": "2307.08621v4",
+    "source_url": "https://arxiv.org/abs/2307.08621v4",
+    "pdf_url": "https://arxiv.org/pdf/2307.08621v4",
+    "pdf_sha256": "b75fdb67fdcc760609a38d28171a785f336ece30f750d210c7379306bb483fa7",
+    "pdf_pages": 14,
+    "passages": [
+      {
+        "location": "§2.1, Equation (5)",
+        "pdf_anchor_page": 3,
+        "anchor": "combines causal masking and exponential decay along relative distance",
+        "anchor_sha256": "9d5f20e5c0da4d65f607ea42d3a3d417516fba68ac1ebddf6c6996c0e3ca0330",
+        "supports": "Causal retention aggregates current and past values with distance-based decay."
+      },
+      {
+        "location": "§2.1, Equation (6)",
+        "pdf_anchor_page": 4,
+        "anchor": "we recurrently obtain the output",
+        "anchor_sha256": "fa8f68dd427e86cfaed0b26f5feae739e216100570efc3b7a86f5ebaac8c0bb0",
+        "supports": "The equivalent recurrent form decays the previous state and adds the current token contribution."
+      },
+      {
+        "location": "§2.3, Training",
+        "pdf_anchor_page": 5,
+        "anchor": "during the training process",
+        "anchor_sha256": "1a0f83ad505b7fada12a8ab55dd8545f59bcd9c289418675d6561f22d49c9b05",
+        "supports": "RetNet uses parallel or chunkwise recurrent computation for training."
+      },
+      {
+        "location": "§2.3, Inference",
+        "pdf_anchor_page": 6,
+        "anchor": "employed during the inference",
+        "anchor_sha256": "aea658c800240f9f9407c96442715d864a4d0d668ac54f2c4bb321ee903b6d97",
+        "supports": "Autoregressive inference uses the recurrent form."
+      }
+    ],
+    "fixture_excerpt_sha256": "4374f61720d26524473288437ae8d428e467d8040c8198d5bd8c722649a055af"
+  },
+  "web:medusa": {
+    "arxiv_version": "2401.10774v3",
+    "source_url": "https://arxiv.org/abs/2401.10774v3",
+    "pdf_url": "https://arxiv.org/pdf/2401.10774v3",
+    "pdf_sha256": "93d98f2e858c87ee04be440ee81ab8ad93700652ed759227d25fcf75cfdd5ef0",
+    "pdf_pages": 27,
+    "passages": [
+      {
+        "location": "§2.1.1, Equation (1)",
+        "pdf_anchor_page": 3,
+        "anchor": "additional decoding heads appended to the last hidden states",
+        "anchor_sha256": "2defdd4e9e898cfcd53bbbdf132b939d72d636bb305a7422ce09a43d6b432df7",
+        "supports": "Additional heads on the original model predict future token positions and propose continuation candidates."
+      },
+      {
+        "location": "Figure 1 and §2.1.2, Figure 2 (PDF pp. 3–4)",
+        "pdf_anchor_page": 2,
+        "anchor": "verify the candidates and accept a continuation",
+        "anchor_sha256": "f693e4c2360d4cee22914a8a40349ff4cbbeb327f811d77c5ebf7de84f547b99",
+        "supports": "Tree attention processes the candidates together. Verification precedes acceptance, and the accepted prefix continues decoding."
+      },
+      {
+        "location": "§2.3.1, Typical Acceptance",
+        "pdf_anchor_page": 5,
+        "anchor": "prediction probability from the original model",
+        "anchor_sha256": "067693b70c3dc1f28c57d4fc097e980d13306fc740f1720ba6ee29c36b22d0dc",
+        "supports": "The proposed typical-acceptance rule uses the original model's token probabilities to select plausible candidates."
+      }
+    ],
+    "fixture_excerpt_sha256": "70a6118db7172cc1ca7394aa8515c1d2b1a285e2315078874d9521bed3e52a74"
+  }
+}
