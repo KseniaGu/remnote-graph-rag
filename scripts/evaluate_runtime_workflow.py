@@ -21,11 +21,14 @@ from backend.configs.search import KnowledgeGraphSearchSettings  # noqa: E402
 from backend.evaluation.evaluation_reporting import (  # noqa: E402
     DEFAULT_EVALUATION_ROOT,
     LIVE_RUNTIME_CHECKPOINT,
+    TASK_RUN_CHECKPOINT,
     allocate_run_dir,
+    content_sha256,
     current_evaluation_fingerprint,
     is_evaluation_report_schema,
     register_completed_run,
     register_failed_run,
+    registered_task_execution,
 )
 from backend.evaluation.request_guard import EvaluationGuard  # noqa: E402
 from backend.evaluation.runtime_evaluation import (  # noqa: E402
@@ -41,6 +44,10 @@ from backend.evaluation.runtime_evaluation import (  # noqa: E402
     write_runtime_artifacts,
 )
 from backend.evaluation.runtime_live import run_controlled_live_scenario  # noqa: E402
+from backend.evaluation.saved_run_report import (  # noqa: E402
+    _digest,
+    _provider_identity,
+)
 from backend.utils.chat_limits import (  # noqa: E402
     EvaluationBudgetUnavailable,
     bind_evaluation_budget,
@@ -112,6 +119,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     _add_budget_args(judge)
     judge.add_argument("--judge-provider", choices=("openrouter",))
     judge.add_argument("--judge-model")
+    judge.add_argument(
+        "--comparison-setup",
+        type=Path,
+        help="Private declared judge setup with a plan, source manifest and human-label digest.",
+    )
     source = judge.add_mutually_exclusive_group(required=True)
     source.add_argument("--source-run", help="Exact evaluation run ID, or latest.")
     source.add_argument(
@@ -425,6 +437,29 @@ def _run_manifest(path: Path) -> dict:
     return manifest if isinstance(manifest, dict) else {}
 
 
+def _requires_live_registration(directory):
+    return any(
+        path.exists() or path.is_symlink()
+        for path in (
+            directory / LIVE_RUNTIME_CHECKPOINT,
+            directory / TASK_RUN_CHECKPOINT,
+            directory / "task_observations.json",
+        )
+    )
+
+
+def _registered_runtime_source(manifest, directory):
+    kind = manifest.get("run_kind")
+    return (
+        is_evaluation_report_schema(manifest.get("report_schema_version"))
+        and manifest.get("status") == "completed"
+        and (
+            kind == "live"
+            or (kind == "offline" and not _requires_live_registration(directory))
+        )
+    )
+
+
 def _resolve_source_records(
     source_run: str | None,
     records_path: Path | None,
@@ -435,12 +470,16 @@ def _resolve_source_records(
         return records_path
     run_root = evaluation_root / "runs"
     if source_run != "latest":
-        candidate = run_root / str(source_run) / "runtime_records.jsonl"
-        manifest = _run_manifest(candidate.parent / "manifest.json")
+        run_id = str(source_run)
+        if Path(run_id).name != run_id or run_id in {"", ".", ".."}:
+            raise ValueError("source run ID must be a single directory name")
+        candidate = run_root / run_id / "runtime_records.jsonl"
+        manifest_path = candidate.parent / "manifest.json"
+        manifest = _run_manifest(manifest_path)
         registered = is_evaluation_report_schema(manifest.get("report_schema_version"))
         if (registered and manifest.get("status") != "completed") or (
-            (candidate.parent / LIVE_RUNTIME_CHECKPOINT).exists()
-            and not (registered and manifest.get("run_kind") == "live")
+            _requires_live_registration(candidate.parent)
+            and not _registered_runtime_source(manifest, candidate.parent)
         ):
             raise ValueError(f"runtime source run is incomplete: {source_run}")
         if not candidate.is_file():
@@ -452,10 +491,8 @@ def _resolve_source_records(
         manifest = _run_manifest(manifest_path)
         candidate = manifest_path.parent / "runtime_records.jsonl"
         if (
-            not is_evaluation_report_schema(manifest.get("report_schema_version"))
+            not _registered_runtime_source(manifest, candidate.parent)
             or manifest.get("evaluation_fingerprint") != current_fingerprint
-            or manifest.get("status") != "completed"
-            or manifest.get("run_kind") not in {"offline", "live"}
             or not candidate.is_file()
         ):
             continue
@@ -465,6 +502,47 @@ def _resolve_source_records(
     if not candidates:
         raise ValueError("no completed runtime run contains every selected case")
     return max(candidates, key=lambda item: item[0])[1]
+
+
+def _declared_judge_source(path, records_path, source_digest, records):
+    setup = json.loads(path.read_bytes())
+    keys = ("plan_sha256", "source_manifest_sha256", "human_labels_sha256")
+    if not all(_digest(setup.get(key)) for key in keys):
+        raise ValueError("judge comparison setup requires reviewed SHA-256 identities")
+    source_bytes = (records_path.parent / "manifest.json").read_bytes()
+    manifest = json.loads(source_bytes)
+    controls = manifest.get("comparison_controls")
+    if (
+        not controls
+        or manifest.get("status") != "completed"
+        or hashlib.sha256(source_bytes).hexdigest() != setup["source_manifest_sha256"]
+        or manifest.get("artifact_sha256", {}).get(records_path.name) != source_digest
+        or any(
+            record.provenance.get("evidence_population") != "generated_response"
+            or record.provenance.get("bounded_evidence_matches_delivery") is not True
+            or not all(
+                _digest(record.provenance.get(key))
+                for key in ("delivery_sha256", "admitted_evidence_sha256")
+            )
+            for record in records
+        )
+    ):
+        raise ValueError("judge source or exact admitted evidence is unverified")
+    return {
+        "comparison_plan_sha256": setup["plan_sha256"],
+        "comparison_controls": {
+            **controls,
+            "case_set": content_sha256(
+                sorted(
+                    (record.scenario_id, record.scenario_version, record.repetition)
+                    for record in records
+                )
+            ),
+            "human_labels": setup["human_labels_sha256"],
+        },
+        "storage_snapshot": manifest.get("storage_snapshot"),
+        "storage_backend": manifest.get("storage_backend"),
+    }
 
 
 def run_judge(args: argparse.Namespace) -> int:
@@ -504,6 +582,25 @@ def run_judge(args: argparse.Namespace) -> int:
             )
         selected_records.append(matches[0])
 
+    source_manifest_sha256 = None
+    if any(
+        record.provenance.get("task_observation_sha256") for record in selected_records
+    ):
+        if records_path.name != "runtime_records.jsonl":
+            raise ValueError(
+                "application judgments require the original canonical runtime records"
+            )
+        _, source_manifest_sha256 = registered_task_execution(
+            records_path.parent, records_source_sha256
+        )
+
+    comparison = (
+        _declared_judge_source(
+            args.comparison_setup, records_path, records_source_sha256, selected_records
+        )
+        if getattr(args, "comparison_setup", None)
+        else {}
+    )
     dimensions = list(dict.fromkeys(args.dimension))
     jobs = [
         (scenario_by_id[record.scenario_id], record, dimension)
@@ -573,6 +670,14 @@ def run_judge(args: argparse.Namespace) -> int:
                 configured_output_token_limit=output_limits[dimension],
                 structured_output_method=args.structured_output_method,
             )
+            result.source_observation_sha256 = content_sha256(
+                record.model_dump(mode="json", exclude_none=True)
+            )
+            if record.provenance.get("bounded_evidence_matches_delivery") is True:
+                result.delivery_sha256 = record.provenance.get("delivery_sha256")
+                result.admitted_evidence_sha256 = record.provenance.get(
+                    "admitted_evidence_sha256"
+                )
             judge_results.append(result)
             output_dir.mkdir(parents=True, exist_ok=True)
             fd = os.open(
@@ -602,6 +707,39 @@ def run_judge(args: argparse.Namespace) -> int:
             judge_results=judge_results,
             judge_provider_calls=attempted_calls,
         )
+        if comparison:
+            serving = {
+                content_sha256(
+                    [
+                        _provider_identity(result.judge_provider, result.judge_model),
+                        _provider_identity(
+                            result.observed_provider, result.observed_model
+                        ),
+                    ]
+                )
+                for result in judge_results
+                if result.status == "success"
+            }
+            comparison["comparison_controls"].update(
+                judge_model=next(iter(serving)) if len(serving) == 1 else None,
+                judge_settings=content_sha256(
+                    {
+                        "framework": "openevals",
+                        "temperature": 0,
+                        "output_limits": output_limits,
+                        "request_timeout": settings.request_timeout,
+                        "structured_output_method": args.structured_output_method,
+                    }
+                ),
+            )
+            comparison["artifact_sha256"] = {
+                name: hashlib.sha256((output_dir / name).read_bytes()).hexdigest()
+                for name in (
+                    "runtime_records.jsonl",
+                    "case_results.jsonl",
+                    "judge_results.jsonl",
+                )
+            }
         register_completed_run(
             output_dir,
             run_kind="judge",
@@ -609,6 +747,11 @@ def run_judge(args: argparse.Namespace) -> int:
                 "source_run": args.source_run,
                 "records": str(records_path),
                 "source_records_file_sha256": records_source_sha256,
+                **(
+                    {"source_manifest_sha256": source_manifest_sha256}
+                    if source_manifest_sha256
+                    else {}
+                ),
                 "case_ids": list(dict.fromkeys(args.case_id)),
                 "dimensions": dimensions,
                 "repetition": args.repetition,
@@ -625,7 +768,11 @@ def run_judge(args: argparse.Namespace) -> int:
                 ),
                 "evaluation_guard": budget.provenance(),
             },
-            metadata={**metadata, "scenario_contract_sha256": scenario_contract},
+            metadata={
+                **metadata,
+                **comparison,
+                "scenario_contract_sha256": scenario_contract,
+            },
         )
         succeeded = sum(result.status == "success" for result in judge_results)
         skipped = sum(result.status == "skipped" for result in judge_results)

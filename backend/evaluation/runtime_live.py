@@ -9,11 +9,13 @@ import time
 import traceback
 import uuid
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from backend.configs.constants import RECURSION_LIMIT
 from backend.configs.search import KnowledgeGraphSearchSettings
+from backend.evaluation.evaluation_reporting import content_sha256
 from backend.evaluation.runtime_evaluation import (
     FailureObservation,
     GraphObservation,
@@ -65,19 +67,137 @@ def _disable_tavily_transport_retries(wrapper: ReflexLearnerWorkflow) -> None:
     session.post = partial(session.post, allow_redirects=False)
 
 
+def _openrouter_serving_route(body, roles):
+    route = body.get("provider")
+    only = route.get("only") if isinstance(route, dict) else None
+    if (
+        len(roles) == 1
+        and isinstance(only, list)
+        and len(only) == 1
+        and isinstance(only[0], str)
+        and only[0]
+        and route.get("allow_fallbacks") is False
+        and not body.get("models")
+        and not body.get("route")
+    ):
+        return {
+            "role": next(iter(roles)),
+            "requested_model": body.get("model"),
+            "requested_provider": only[0],
+            "require_parameters": route.get("require_parameters"),
+        }
+    return None
+
+
+_SSE_FRAME_END = re.compile(rb"(?>\r\n|\r|(?<!\r)\n){2}")
+_MAX_SERVING_FRAME_BYTES = 64 * 1024
+_SERVING_FIELDS = {
+    "model": "observed_model",
+    "provider": "observed_provider",
+    "system_fingerprint": "system_fingerprint",
+}
+
+
+def _observe_openrouter_stream(response, route, serving_by_id):
+    """Inspect only serving fields as the SDK consumes its existing byte stream."""
+    # The SDK drops explicit upstream provider metadata during SSE decoding.
+    original_bytes = response.aiter_bytes
+    response_id = None
+    proof = {}
+    observed = dict.fromkeys(_SERVING_FIELDS.values())
+
+    def finish():
+        if route and serving_by_id.get(response_id) is proof:
+            proof.update(route, **observed)
+
+    def observe_frame(frame):
+        nonlocal response_id
+        data = b"\n".join(
+            line[5:].removeprefix(b" ")
+            for line in frame.removeprefix(b"\xef\xbb\xbf").splitlines()
+            if line.startswith(b"data:")
+        )
+        if not data:
+            return True
+        if data == b"[DONE]":
+            finish()
+            return False
+        try:
+            payload = json.loads(data)
+        except (ValueError, RecursionError):
+            return False
+        candidate = payload.get("id") if isinstance(payload, dict) else None
+        if not isinstance(candidate, str) or not candidate:
+            return False
+        if response_id is None:
+            response_id = candidate
+            serving_by_id[candidate] = proof if candidate not in serving_by_id else None
+        elif candidate != response_id:
+            serving_by_id[candidate] = None
+            return False
+        for field, key in _SERVING_FIELDS.items():
+            value = payload.get(field)
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                return False
+            if not value.strip():
+                continue
+            if observed[key] not in (None, value):
+                return False
+            observed[key] = value
+        return True
+
+    def scan_frames(data):
+        start = 0
+        for boundary in _SSE_FRAME_END.finditer(data):
+            # A trailing CR may be the first byte of a split CRLF.
+            if boundary.end() == len(data) and data.endswith(b"\r"):
+                break
+            end = boundary.start()
+            if end - start > _MAX_SERVING_FRAME_BYTES or not observe_frame(
+                data[start:end]
+            ):
+                return None
+            start = boundary.end()
+        return data[start:] if len(data) - start <= _MAX_SERVING_FRAME_BYTES else None
+
+    async def observed_bytes(chunk_size=None):
+        pending = b""
+        async for chunk in original_bytes(chunk_size=chunk_size):
+            if pending is not None:
+                pending = scan_frames(pending + chunk)
+            yield chunk
+        if pending is not None and observe_frame(pending):
+            finish()
+
+    response.aiter_bytes = observed_bytes
+
+
 @contextmanager
-def _capture_openrouter_wire_usage(wrapper: ReflexLearnerWorkflow):
-    """Observe JSON usage on evaluation clients without reading streaming bodies."""
+def _capture_openrouter_wire_usage(
+    wrapper: ReflexLearnerWorkflow, *, serving_by_id=None
+):
+    """Capture JSON usage and, when requested, serving proof on evaluation clients."""
     seen = set()
     captured: dict[str, dict[str, Any] | None] = {}
 
-    async def after_response(response: Any) -> None:
-        # Streaming must remain streaming; normalized-only metadata stays unknown.
-        if "application/json" not in response.headers.get("content-type", "").lower():
+    async def after_response(response: Any, roles: set[str]) -> None:
+        content_type = response.headers.get("content-type", "").lower()
+        is_json = "application/json" in content_type
+        observe_sse = serving_by_id is not None and "text/event-stream" in content_type
+        if not is_json and not observe_sse:
             return
         try:
             request_body = json.loads(response.request.content)
-            if isinstance(request_body, dict) and request_body.get("stream") is True:
+            if not isinstance(request_body, dict):
+                return
+            if request_body.get("stream") is True:
+                if observe_sse:
+                    route = _openrouter_serving_route(request_body, roles)
+                    _observe_openrouter_stream(response, route, serving_by_id)
+                return
+            if not is_json:
                 return
             await response.aread()
             payload = response.json()
@@ -100,36 +220,51 @@ def _capture_openrouter_wire_usage(wrapper: ReflexLearnerWorkflow):
             }
             # Duplicate response IDs cannot be matched safely, even with equal data.
             captured[request_id] = value if request_id not in captured else None
+            if serving_by_id is not None:
+                serving_by_id[request_id] = (
+                    None
+                    if request_id in serving_by_id
+                    else _openrouter_serving_route(request_body, roles)
+                )
+                if serving := serving_by_id[request_id]:
+                    serving.update(
+                        (key, payload.get(field))
+                        for field, key in _SERVING_FIELDS.items()
+                    )
         except Exception:
             # Diagnostics must never change request behavior or expose payloads.
             return
 
-    def remove_hook(entries) -> None:
-        if after_response in entries:
-            entries.remove(after_response)
+    client_roles = {}
 
-    def visit(value: Any) -> None:
-        if value is None or id(value) in seen:
+    def remove_hook(entries, hook):
+        if hook in entries:
+            entries.remove(hook)
+
+    def visit(value: Any, role: str) -> None:
+        if value is None or (id(value), role) in seen:
             return
-        seen.add(id(value))
+        seen.add((id(value), role))
         sdk = getattr(value, "client", None)
         client = getattr(getattr(sdk, "sdk_configuration", None), "async_client", None)
         if client is not None and hasattr(client, "event_hooks"):
             entries = client.event_hooks["response"]
-            if id(entries) not in seen:
-                seen.add(id(entries))
-                cleanup.callback(remove_hook, entries)
-                entries.append(after_response)
+            if id(entries) not in client_roles:
+                client_roles[id(entries)] = set()
+                hook = partial(after_response, roles=client_roles[id(entries)])
+                cleanup.callback(remove_hook, entries, hook)
+                entries.append(hook)
+            client_roles[id(entries)].add(role)
         for attr in ("bound", "steps", "steps__"):
             child = getattr(value, attr, None)
             if isinstance(child, dict):
                 for item in child.values():
-                    visit(item)
+                    visit(item, role)
             elif isinstance(child, (list, tuple)):
                 for item in child:
-                    visit(item)
+                    visit(item, role)
             elif child is not None:
-                visit(child)
+                visit(child, role)
 
     with ExitStack() as cleanup:
         workflow = getattr(wrapper, "_workflow", None)
@@ -142,7 +277,7 @@ def _capture_openrouter_wire_usage(wrapper: ReflexLearnerWorkflow):
             "mentor",
             "visualizer",
         ):
-            visit(getattr(workflow, role, None))
+            visit(getattr(workflow, role, None), role)
         yield captured
 
 
@@ -246,201 +381,290 @@ async def run_controlled_live_scenario(
         turn_id=run_id,
     )
 
-    agent_sequence: list[str] = []
-    route_decisions: list[str] = []
-    retrieval_statuses: list[str] = []
-    tools_by_run_id: dict[str, ToolObservation] = {}
-    raw_graph_output: Any = None
-    providers: list[ProviderObservation] = []
-    observed_wire_ids: set[str] = set()
-    failures: list[FailureObservation] = []
-    final_state: dict[str, Any] = {}
-    trace_status = "success"
-    started = time.monotonic()
     with (
         without_automatic_tracing(),
         bind_chat_turn(turn_context),
         _evaluation_retry_guard(),
         _capture_openrouter_wire_usage(wrapper) as wire_usage_by_id,
     ):
-        try:
-            async for event in graph.astream_events(
-                initial_state, config=config, version="v2"
+        return await record_live_events(
+            graph.astream_events(initial_state, config=config, version="v2"),
+            scenario,
+            wrapper,
+            turn_context,
+            run_id=run_id,
+            thread_id=thread_id,
+            checkpoint_ns=checkpoint_ns,
+            input_message_count=len(messages),
+            repetition=repetition,
+            wire_usage_by_id=wire_usage_by_id,
+            diagnostics_path=diagnostics_path,
+            settings=KnowledgeGraphSearchSettings(),
+            started=time.monotonic(),
+        )
+
+
+async def record_live_events(
+    events,
+    scenario: RuntimeScenario,
+    wrapper: ReflexLearnerWorkflow,
+    turn_context: ChatTurnContext,
+    *,
+    run_id: str,
+    thread_id: str,
+    checkpoint_ns: str,
+    input_message_count: int,
+    repetition: int,
+    wire_usage_by_id: dict,
+    settings: KnowledgeGraphSearchSettings,
+    started: float,
+    diagnostics_path: Path | None = None,
+    event_clock=time.monotonic,
+    serving_by_id: dict | None = None,
+) -> RuntimeRecord:
+    """Convert a single graph event stream into the native runtime record."""
+    agent_sequence: list[str] = []
+    route_decisions: list[str] = []
+    retrieval_statuses: list[str] = []
+    tools_by_run_id: dict[str, ToolObservation] = {}
+    raw_graph_output: Any = None
+    providers: list[ProviderObservation] = []
+    serving_observations = {}
+    observed_serving_ids: set[str] = set()
+    observed_wire_ids: set[str] = set()
+    failures: list[FailureObservation] = []
+    final_state: dict[str, Any] = {}
+    trace_status = "success"
+    invocations = {}
+    try:
+        async for event in events:
+            observed_at = event_clock()
+            event_type = str(event.get("event") or "")
+            name = str(event.get("name") or "")
+            event_run_id = str(event.get("run_id") or "")
+            metadata = (
+                event.get("metadata") if isinstance(event.get("metadata"), dict) else {}
+            )
+            node = str(metadata.get("langgraph_node") or "")
+            data = event.get("data") if isinstance(event.get("data"), dict) else {}
+
+            if diagnostics_path is not None:
+                _write_live_diagnostic(diagnostics_path, event, turn_context)
+
+            if (
+                event_type == "on_chain_start"
+                and name == node
+                and node
+                in {
+                    "orchestrator",
+                    "retriever",
+                    "researcher",
+                    "analyst",
+                    "mentor",
+                    "visualizer",
+                }
             ):
-                event_type = str(event.get("event") or "")
-                name = str(event.get("name") or "")
-                event_run_id = str(event.get("run_id") or "")
-                metadata = (
-                    event.get("metadata")
-                    if isinstance(event.get("metadata"), dict)
+                invocations.setdefault(
+                    event_run_id,
+                    {
+                        "kind": "agent",
+                        "name": node,
+                        "start_offset": observed_at - started,
+                        "end_offset": None,
+                        "outcome": "incomplete",
+                    },
+                )
+                if not agent_sequence or agent_sequence[-1] != node:
+                    agent_sequence.append(node)
+            elif event_type in {"on_chain_end", "on_chain_error"} and name == node:
+                invocation = invocations.get(event_run_id)
+                if invocation and invocation["kind"] == "agent":
+                    invocation.update(
+                        end_offset=observed_at - started,
+                        outcome="completed"
+                        if event_type == "on_chain_end"
+                        else "failed",
+                    )
+                output = data.get("output")
+                if isinstance(output, dict):
+                    if node == "orchestrator" and output.get("next_step"):
+                        route_decisions.append(str(output["next_step"]))
+                    if node == "retriever" and output.get("retrieval_status"):
+                        retrieval_statuses.append(str(output["retrieval_status"]))
+            elif event_type == "on_tool_start":
+                invocations.setdefault(
+                    event_run_id,
+                    {
+                        "kind": "tool",
+                        "name": name,
+                        "start_offset": observed_at - started,
+                        "end_offset": None,
+                        "outcome": "incomplete",
+                    },
+                )
+                arguments = (
+                    _redact_mapping(data["input"])
+                    if isinstance(data.get("input"), dict)
                     else {}
                 )
-                node = str(metadata.get("langgraph_node") or "")
-                data = event.get("data") if isinstance(event.get("data"), dict) else {}
-
-                if diagnostics_path is not None:
-                    _write_live_diagnostic(diagnostics_path, event, turn_context)
-
-                if (
-                    event_type == "on_chain_start"
-                    and name == node
-                    and node
-                    in {
-                        "orchestrator",
-                        "retriever",
-                        "researcher",
-                        "analyst",
-                        "mentor",
-                        "visualizer",
-                    }
-                ):
-                    if not agent_sequence or agent_sequence[-1] != node:
-                        agent_sequence.append(node)
-                elif event_type == "on_chain_end" and name == node:
-                    output = data.get("output")
-                    if isinstance(output, dict):
-                        if node == "orchestrator" and output.get("next_step"):
-                            route_decisions.append(str(output["next_step"]))
-                        if node == "retriever" and output.get("retrieval_status"):
-                            retrieval_statuses.append(str(output["retrieval_status"]))
-                elif event_type == "on_tool_start":
-                    arguments = (
-                        _redact_mapping(data["input"])
-                        if isinstance(data.get("input"), dict)
-                        else {}
+                tools_by_run_id[event_run_id] = ToolObservation(
+                    run_id=event_run_id,
+                    name=name,
+                    node=node,
+                    arguments=arguments,
+                    status="running",
+                )
+            elif event_type in {"on_tool_end", "on_tool_error"}:
+                invocation = invocations.get(event_run_id)
+                if invocation and invocation["kind"] == "tool":
+                    invocation.update(
+                        end_offset=observed_at - started,
+                        outcome="completed"
+                        if event_type == "on_tool_end"
+                        else "failed",
                     )
-                    tools_by_run_id[event_run_id] = ToolObservation(
+                observation = tools_by_run_id.get(event_run_id)
+                if observation is None:
+                    observation = ToolObservation(
                         run_id=event_run_id,
                         name=name,
                         node=node,
-                        arguments=arguments,
-                        status="running",
                     )
-                elif event_type in {"on_tool_end", "on_tool_error"}:
-                    observation = tools_by_run_id.get(event_run_id)
-                    if observation is None:
-                        observation = ToolObservation(
-                            run_id=event_run_id,
-                            name=name,
-                            node=node,
-                        )
-                        tools_by_run_id[event_run_id] = observation
-                    observation.status = (
-                        "success" if event_type == "on_tool_end" else "error"
-                    )
-                    output = _tool_evaluation_output(name, data.get("output"))
-                    observation.evidence_ids = sorted(_find_evidence_ids(output))
-                    observation.bounded_evidence = _bounded_evidence_from_tool_output(
-                        output,
-                        tool_name=name,
-                        arguments=observation.arguments,
-                    )
-                    if (
-                        name == "get_subgraphs_to_visualize"
-                        and event_type == "on_tool_end"
+                    tools_by_run_id[event_run_id] = observation
+                observation.status = (
+                    "success" if event_type == "on_tool_end" else "error"
+                )
+                output = _tool_evaluation_output(name, data.get("output"))
+                observation.evidence_ids = sorted(_find_evidence_ids(output))
+                observation.bounded_evidence = _bounded_evidence_from_tool_output(
+                    output,
+                    tool_name=name,
+                    arguments=observation.arguments,
+                )
+                if name == "get_subgraphs_to_visualize" and event_type == "on_tool_end":
+                    raw_graph_output = output
+                if event_type == "on_tool_error":
+                    tool_error = data.get("error")
+                    if isinstance(
+                        tool_error,
+                        (EvaluationBudgetExceeded, EvaluationBudgetUnavailable),
                     ):
-                        raw_graph_output = output
-                    if event_type == "on_tool_error":
-                        tool_error = data.get("error")
-                        if isinstance(
-                            tool_error,
-                            (EvaluationBudgetExceeded, EvaluationBudgetUnavailable),
+                        raise tool_error
+                    if isinstance(tool_error, BaseException):
+                        _raise_capacity_stop(tool_error)
+                    failures.append(
+                        FailureObservation(
+                            code="tool_error", node=node, run_id=event_run_id
+                        )
+                    )
+            elif event_type == "on_chat_model_end":
+                output = data.get("output")
+                metadata_value = getattr(output, "response_metadata", {})
+                response_metadata = (
+                    metadata_value if isinstance(metadata_value, dict) else {}
+                )
+                usage_metadata = getattr(output, "usage_metadata", {}) or {}
+                response_id = response_metadata.get("id")
+                wire_usage = (
+                    wire_usage_by_id.get(response_id)
+                    if isinstance(response_id, str)
+                    else None
+                )
+                if isinstance(wire_usage, dict):
+                    observed_wire_ids.add(response_id)
+                    response_metadata = {
+                        **response_metadata,
+                        "token_usage": wire_usage,
+                    }
+                configured_adapter = metadata.get("ls_provider")
+                observed_adapter = response_metadata.get("model_provider")
+                normalized_untrusted = (
+                    name == "ChatOpenRouter"
+                    or "openrouter" in (configured_adapter, observed_adapter)
+                    or not (configured_adapter or name == "ChatOllama")
+                )
+                content = getattr(output, "content", "")
+                tool_calls = getattr(output, "tool_calls", []) or []
+                provider = ProviderObservation(
+                    # Multiple callbacks for one response share the wire identity.
+                    run_id=(
+                        f"wire-response:{response_id}"
+                        if isinstance(wire_usage, dict)
+                        else event_run_id
+                    ),
+                    node=node,
+                    configured_provider=str(metadata.get("ls_provider") or ""),
+                    configured_model=str(metadata.get("ls_model_name") or ""),
+                    status="success",
+                    **_provider_response_fields(
+                        response_metadata,
+                        usage_metadata,
+                        normalized_untrusted=normalized_untrusted,
+                        wire_captured=isinstance(wire_usage, dict),
+                    ),
+                    content_present=bool(str(content or "").strip()),
+                    tool_call_count=len(tool_calls),
+                    configured_output_token_limit=_int_or_none(
+                        metadata.get("ls_max_tokens")
+                        or metadata.get("max_tokens")
+                        or metadata.get("num_predict")
+                    ),
+                )
+                providers.append(provider)
+                if serving_by_id is not None and isinstance(response_id, str):
+                    observed = serving_by_id.get(response_id)
+                    if observed and (
+                        observed["role"] == node
+                        or (
+                            node == "researcher"
+                            and observed["role"]
+                            in {"researcher_with_tools", "researcher_structured"}
+                            and name == observed["role"]
+                        )
+                    ):
+                        provider.role = observed["role"]
+                        # The SDK may omit the upstream provider from its normalized message.
+                        if not provider.provider and isinstance(
+                            observed["observed_provider"], str
                         ):
-                            raise tool_error
-                        if isinstance(tool_error, BaseException):
-                            _raise_capacity_stop(tool_error)
-                        failures.append(
-                            FailureObservation(
-                                code="tool_error", node=node, run_id=event_run_id
-                            )
+                            provider.provider = observed["observed_provider"]
+                        if response_id not in observed_serving_ids:
+                            serving_observations[provider.run_id] = observed
+                            observed_serving_ids.add(response_id)
+                if provider.stop_reason == "length":
+                    failures.append(
+                        FailureObservation(
+                            code=(
+                                "model_output_truncated"
+                                if not provider.content_present
+                                and not provider.tool_call_count
+                                else "model_output_length_limit"
+                            ),
+                            node=node,
+                            run_id=event_run_id,
                         )
-                elif event_type == "on_chat_model_end":
-                    output = data.get("output")
-                    metadata_value = getattr(output, "response_metadata", {})
-                    response_metadata = (
-                        metadata_value if isinstance(metadata_value, dict) else {}
                     )
-                    usage_metadata = getattr(output, "usage_metadata", {}) or {}
-                    response_id = response_metadata.get("id")
-                    wire_usage = (
-                        wire_usage_by_id.get(response_id)
-                        if isinstance(response_id, str)
-                        else None
-                    )
-                    if isinstance(wire_usage, dict):
-                        observed_wire_ids.add(response_id)
-                        response_metadata = {
-                            **response_metadata,
-                            "token_usage": wire_usage,
-                        }
-                    configured_adapter = metadata.get("ls_provider")
-                    observed_adapter = response_metadata.get("model_provider")
-                    normalized_untrusted = (
-                        name == "ChatOpenRouter"
-                        or "openrouter" in (configured_adapter, observed_adapter)
-                        or not (configured_adapter or name == "ChatOllama")
-                    )
-                    content = getattr(output, "content", "")
-                    tool_calls = getattr(output, "tool_calls", []) or []
-                    provider = ProviderObservation(
-                        # Multiple callbacks for one response share the wire identity.
-                        run_id=(
-                            f"wire-response:{response_id}"
-                            if isinstance(wire_usage, dict)
-                            else event_run_id
-                        ),
-                        node=node,
-                        configured_provider=str(metadata.get("ls_provider") or ""),
-                        configured_model=str(metadata.get("ls_model_name") or ""),
-                        status="success",
-                        **_provider_response_fields(
-                            response_metadata,
-                            usage_metadata,
-                            normalized_untrusted=normalized_untrusted,
-                            wire_captured=isinstance(wire_usage, dict),
-                        ),
-                        content_present=bool(str(content or "").strip()),
-                        tool_call_count=len(tool_calls),
-                        configured_output_token_limit=_int_or_none(
-                            metadata.get("ls_max_tokens")
-                            or metadata.get("max_tokens")
-                            or metadata.get("num_predict")
-                        ),
-                    )
-                    providers.append(provider)
-                    if provider.stop_reason == "length":
-                        failures.append(
-                            FailureObservation(
-                                code=(
-                                    "model_output_truncated"
-                                    if not provider.content_present
-                                    and not provider.tool_call_count
-                                    else "model_output_length_limit"
-                                ),
-                                node=node,
-                                run_id=event_run_id,
-                            )
-                        )
-                elif event_type == "on_chain_end" and name == "LangGraph":
-                    output = data.get("output")
-                    if isinstance(output, dict):
-                        final_state = output
-        except (EvaluationBudgetExceeded, EvaluationBudgetUnavailable) as exc:
-            if diagnostics_path is not None:
-                _write_live_exception(diagnostics_path, exc, turn_context)
-            raise
-        except Exception as exc:
-            if diagnostics_path is not None:
-                _write_live_exception(diagnostics_path, exc, turn_context)
-            _raise_capacity_stop(exc)
-            if diagnostics_path is not None:
-                raise RuntimeError(
-                    f"controlled live execution stopped: {_diagnostic_text(exc)}"
-                ) from exc
-            trace_status = "error"
-            code = _live_error_code(exc)
-            failures.append(FailureObservation(code=code, node="workflow"))
+            elif event_type == "on_chain_end" and name == "LangGraph":
+                output = data.get("output")
+                if isinstance(output, dict):
+                    final_state = output
+    except (EvaluationBudgetExceeded, EvaluationBudgetUnavailable) as exc:
+        if diagnostics_path is not None:
+            _write_live_exception(diagnostics_path, exc, turn_context)
+        raise
+    except Exception as exc:
+        if diagnostics_path is not None:
+            _write_live_exception(diagnostics_path, exc, turn_context)
+        _raise_capacity_stop(exc)
+        if diagnostics_path is not None:
+            raise RuntimeError(
+                f"controlled live execution stopped: {_diagnostic_text(exc)}"
+            ) from exc
+        trace_status = "error"
+        code = _live_error_code(exc)
+        failures.append(FailureObservation(code=code, node="workflow"))
 
+    graph_terminal = event_clock() - started
     # A JSON response may be rejected by SDK validation before a model-end
     # callback exists. Preserve its uniquely identified wire fields separately.
     for response_id, wire_usage in wire_usage_by_id.items():
@@ -460,7 +684,7 @@ async def run_controlled_live_scenario(
         raw_graph_output, final_state.get("visual_artifacts")
     )
 
-    final_response = _live_final_response(final_state, len(messages))
+    final_response = _live_final_response(final_state, input_message_count)
     response_origin = "graph_message" if final_response else "unavailable"
     if (
         not final_response
@@ -491,11 +715,10 @@ async def run_controlled_live_scenario(
     if sources_exhausted:
         failures.append(FailureObservation(code="sources_exhausted"))
 
-    settings = KnowledgeGraphSearchSettings()
     usage = _aggregate_event_usage(
         providers, attempted=turn_context.llm_provider_attempts
     )
-    usage.latency_seconds = time.monotonic() - started
+    usage.latency_seconds = graph_terminal
     usage.logical_llm_calls = turn_context.logical_llm_calls
     usage.provider_attempts = turn_context.llm_provider_attempts
     usage.retries = turn_context.retries_used
@@ -519,6 +742,9 @@ async def run_controlled_live_scenario(
         for tool in tools
     )
     worker_sequence = [name for name in agent_sequence if name != "orchestrator"]
+    serving = _fixed_serving_provenance(
+        providers, serving_observations, turn_context.llm_provider_attempts
+    )
     return RuntimeRecord(
         scenario_id=scenario.id,
         scenario_version=scenario.version,
@@ -557,6 +783,7 @@ async def run_controlled_live_scenario(
         ),
         usage=usage,
         provenance={
+            **({"serving": serving} if serving else {}),
             "response_origin": response_origin,
             "source_configuration_status": "verified",
             "thread_id": thread_id,
@@ -564,8 +791,70 @@ async def run_controlled_live_scenario(
             "evaluation_run_id": run_id,
             "analyst_retrieval_mode": settings.analyst_retrieval_mode,
             "visualizer_retrieval_mode": settings.visualizer_retrieval_mode,
+            "graph_measurement": {
+                "boundary": "controlled_workflow",
+                "unit": "seconds",
+                "terminal_offset": graph_terminal,
+                "invocations": list(invocations.values()),
+                "first_useful_output": None,
+                "first_useful_output_reason": "presentation_not_exercised",
+            },
         },
     )
+
+
+def _fixed_serving_provenance(providers, observations, attempts):
+    """Accept one verified route and serving identity per role and accounted send."""
+    if (
+        not attempts
+        or len(observations) != attempts
+        or len({event.run_id for event in providers}) != attempts
+    ):
+        return None
+    configured, served = {}, {}
+    for event in providers:
+        wire = observations.get(event.run_id)
+        if not wire:
+            return None
+        requested = wire["requested_model"]
+        provider = wire["requested_provider"]
+        actual = wire["observed_provider"]
+        if (
+            not requested
+            or requested == "openrouter/free"
+            or provider.casefold() == "openrouter"
+            or requested != event.configured_model
+            or event.configured_provider != "openrouter"
+            or requested != wire["observed_model"]
+            or requested != event.model
+            or not isinstance(actual, str)
+            or actual.casefold() != provider.casefold()
+            or not event.provider
+            or actual.casefold() != event.provider.casefold()
+        ):
+            return None
+        route = [
+            event.configured_provider,
+            requested,
+            provider.casefold(),
+            wire["require_parameters"],
+        ]
+        fingerprint = wire["system_fingerprint"]
+        identity = [
+            actual.casefold(),
+            event.model,
+            fingerprint if isinstance(fingerprint, str) else None,
+        ]
+        if (
+            configured.setdefault(event.role, route) != route
+            or served.setdefault(event.role, identity) != identity
+        ):
+            return None
+    return {
+        "configured_sha256": content_sha256(configured),
+        "observed_sha256": content_sha256(served),
+        "fallback_disabled": True,
+    }
 
 
 def _diagnostic_text(value: Any) -> str:

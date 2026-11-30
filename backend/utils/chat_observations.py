@@ -3,7 +3,9 @@
 import asyncio
 from collections.abc import Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from time import monotonic
 from uuid import uuid4
 
@@ -50,6 +52,18 @@ _OUTCOMES = (
     _EXCLUDED | _SUCCESS | {"empty", "error", "interrupted", "incomplete", "timeout"}
 )
 _PROVIDER_NAMES = {provider.value for provider in LLMProviderType} | {"tavily"}
+_submit_capture = ContextVar("evaluation_submit_capture", default=None)
+
+
+@contextmanager
+def capture_submit_observations():
+    """Collect bounded observations in an explicitly scoped local evaluation."""
+    rows = []
+    token = _submit_capture.set(rows)
+    try:
+        yield rows
+    finally:
+        _submit_capture.reset(token)
 
 
 def safe_reason(reason: str) -> str:
@@ -67,6 +81,38 @@ class SubmitObservation:
     has_first_output: bool = False
     has_answer: bool = False
     has_graph: bool = False
+    measurement: dict | None = dataclass_field(init=False, default=None)
+
+    def __post_init__(self):
+        rows = _submit_capture.get()
+        if rows is not None:
+            self.measurement = {
+                "boundary": "reflex_application",
+                "unit": "seconds",
+                "offsets": dict.fromkeys(
+                    (
+                        "history_load_start",
+                        "history_load_end",
+                        "summary_load_start",
+                        "summary_load_end",
+                        "admission_start",
+                        "admission_end",
+                        "workflow_start",
+                        "first_useful_output",
+                        "terminal_delivery",
+                        "persistence_start",
+                        "persistence_end",
+                    )
+                ),
+                "tool_invocations": [],
+            }
+            rows.append(self.measurement)
+
+    def mark(self, name: str, now: float | None = None, *, clock=monotonic) -> None:
+        if self.measurement is not None:
+            self.measurement["offsets"][name] = (
+                clock() if now is None else now
+            ) - self.started_at
 
     @property
     def origin(self) -> str:
@@ -79,6 +125,7 @@ class SubmitObservation:
         self.has_graph |= graph
         if not self.has_first_output:
             self.has_first_output = True
+            self.mark("first_useful_output", now)
             metrics.record(
                 "chat_first_useful_duration", now - self.started_at, origin=self.origin
             )
@@ -102,6 +149,29 @@ class SubmitObservation:
         else:
             eligibility = "excluded" if outcome in _EXCLUDED else "service_failure"
         origin = self.origin
+        if self.measurement is not None:
+            self.mark("terminal_delivery", now)
+            context = self.context
+            attempts = context.llm_provider_attempts if context else 0
+            self.measurement.update(
+                outcome=outcome,
+                origin=origin,
+                reason=safe_reason(reason),
+                turn_id=context.turn_id if context else None,
+                provider_attempts=attempts,
+                search_attempts=context.tavily_attempts if context else 0,
+                token_observations={
+                    key: {
+                        "attempts": context.observed_token_attempts[key]
+                        if context
+                        else 0,
+                        "subtotal": context.observed_tokens[key]
+                        if context and context.observed_token_attempts[key]
+                        else None,
+                    }
+                    for key in ("input", "output", "total")
+                },
+            )
         metrics.add(
             "chat_turns", origin=origin, outcome=outcome, eligibility=eligibility
         )
@@ -261,9 +331,32 @@ def record_stage(
     )
 
 
+def capture_tool_invocation(
+    context: ChatTurnContext, stage: str, outcome: str, started: float, ended: float
+) -> None:
+    rows = _submit_capture.get()
+    if rows is not None:
+        for row in reversed(rows):
+            if row.get("turn_id") == context.turn_id:
+                zero = row.get("workflow_started_at")
+                if zero is None:
+                    break
+                row["tool_invocations"].append(
+                    {
+                        "name": stage,
+                        "outcome": outcome,
+                        "start_offset": started - zero,
+                        "end_offset": ended - zero,
+                    }
+                )
+                break
+
+
 @contextmanager
-def observe_admission(clock=monotonic):
+def observe_admission(clock=monotonic, observation: SubmitObservation | None = None):
     started = clock()
+    if observation is not None:
+        observation.mark("admission_start", started)
     result = "failed"
     try:
         yield
@@ -276,4 +369,7 @@ def observe_admission(clock=monotonic):
             result = "rejected"
         raise
     finally:
-        metrics.record("chat_admission_duration", clock() - started, result=result)
+        ended = clock()
+        if observation is not None:
+            observation.mark("admission_end", ended)
+        metrics.record("chat_admission_duration", ended - started, result=result)

@@ -19,13 +19,24 @@ from backend.utils.chat_limits import (
 
 class EvaluationGuard:
     def __init__(
-        self, path: Path, *, quota: dict, max_attempts: int, max_web_attempts: int = 0
+        self,
+        path: Path,
+        *,
+        quota: dict,
+        max_attempts: int,
+        max_web_attempts: int = 0,
+        fixed_provider: str | None = None,
     ):
         self.path = Path(path).resolve()
         self.quota = quota
         self.max_attempts = max_attempts
         self.max_web_attempts = max_web_attempts
         self.allow_tavily = max_web_attempts > 0
+        if fixed_provider is not None and (
+            not fixed_provider or fixed_provider != fixed_provider.strip()
+        ):
+            raise ValueError("fixed provider must name one explicit upstream provider")
+        self.fixed_provider = fixed_provider
         self.attempts = 0
         self.web_attempts = 0
         self._lock = None
@@ -221,3 +232,7 @@ class EvaluationGuard:
 
     def provenance(self):
         return {"provider_attempts": self.attempts, "web_attempts": self.web_attempts}
+
+    @property
+    def active(self) -> bool:
+        return self._lock is not None

@@ -332,8 +332,12 @@ def _study_source(source: ResponseSource, *, note_number: int = 1) -> StudySourc
     )
 
 
-def _with_note_previews(message: Message) -> Message:
-    evidence = resolve_response_evidence(message.evidence)
+def _with_note_previews(message: Message, get_document=None) -> Message:
+    evidence = (
+        resolve_response_evidence(message.evidence)
+        if get_document is None
+        else resolve_response_evidence(message.evidence, get_document=get_document)
+    )
     if evidence is message.evidence:
         return message
     return message.model_copy(update={"evidence": evidence})
@@ -674,7 +678,9 @@ class AppState(rx.State):
 
         await complete_on_cancel(asyncio.to_thread(guarded_write))
 
-    async def _persist_current_session_snapshot(self, request: _ActiveRequest) -> None:
+    async def _persist_current_session_snapshot(
+        self, request: _ActiveRequest, memory=None
+    ) -> None:
         try:
             async with self:
                 if (
@@ -695,7 +701,10 @@ class AppState(rx.State):
                     ],
                 )
             await self._write_for_request(
-                request, lambda: get_session_memory_store().replace_snapshot(snapshot)
+                request,
+                lambda: (memory or get_session_memory_store()).replace_snapshot(
+                    snapshot
+                ),
             )
         except Exception as exc:
             logger.warning(
@@ -703,17 +712,17 @@ class AppState(rx.State):
             )
 
     async def _load_session_snapshot(
-        self, session_id: str
+        self, session_id: str, memory=None, get_document=None
     ) -> tuple[bool, SessionSnapshot | None]:
         def load():
-            snapshot = get_session_memory_store().get(
+            snapshot = (memory or get_session_memory_store()).get(
                 session_id, require_available=True
             )
             if snapshot is not None and snapshot.session_id == session_id:
                 snapshot = snapshot.model_copy(
                     update={
                         "messages": [
-                            _with_note_previews(message)
+                            _with_note_previews(message, get_document)
                             for message in snapshot.messages
                         ]
                     }
@@ -965,7 +974,7 @@ class AppState(rx.State):
         """Processes the current composer value for non-form callers."""
         await self._process_message(None)
 
-    async def _process_message(self, user_message: str | None):
+    async def _process_message(self, user_message: str | None, *, submit_services=None):
         """Own admission, mutation, persistence and cleanup for one request."""
         request: _ActiveRequest | None = None
         admission: ChatAdmission | None = None
@@ -1010,8 +1019,15 @@ class AppState(rx.State):
                 needs_hydration = (
                     not self.messages and self._hydrated_session_id != session_id
                 )
+            observation.mark("history_load_start", clock=monotonic)
             if needs_hydration:
-                available, snapshot = await self._load_session_snapshot(session_id)
+                available, snapshot = (
+                    await self._load_session_snapshot(session_id)
+                    if submit_services is None
+                    else await self._load_session_snapshot(
+                        session_id, submit_services.memory, submit_services.get_document
+                    )
+                )
             async with self:
                 if not self._owns_request(request):
                     observation.finish("cancelled", "cancelled", monotonic())
@@ -1022,10 +1038,17 @@ class AppState(rx.State):
                     self._hydrated_session_id == session_id and not self.messages
                 )
                 message_history = workflow_history(self.messages)
+            observation.mark("history_load_end", clock=monotonic)
             policy = (
-                _get_quick_action_cache_policy(user_message) if known_empty else None
+                _get_quick_action_cache_policy(user_message)
+                if known_empty and submit_services is None
+                else None
             )
-            limit_service = get_chat_limit_service()
+            limit_service = (
+                get_chat_limit_service()
+                if submit_services is None
+                else submit_services.limits
+            )
             cached = None
             if policy:
                 cache_prompt = str(policy.get("prompt", user_message))
@@ -1047,7 +1070,7 @@ class AppState(rx.State):
                 if cached
                 else limit_service.admit_expensive_turn
             )
-            with observe_admission(monotonic):
+            with observe_admission(monotonic, observation):
                 admission = await admit(visitor_id, session_id)
             observation.context = admission.context
             admission.context.observe_serving = observation.submitted
@@ -1104,23 +1127,36 @@ class AppState(rx.State):
                 observation.finish(telemetry_outcome, status, monotonic())
                 return
 
+            observation.mark("summary_load_start", clock=monotonic)
             try:
                 session_summary = await asyncio.to_thread(
-                    lambda: get_session_memory_store().get_prompt_summary(
-                        session_id, user_message
-                    )
+                    lambda: (
+                        get_session_memory_store()
+                        if submit_services is None
+                        else submit_services.memory
+                    ).get_prompt_summary(session_id, user_message)
                 )
             except Exception as exc:
                 logger.warning(
                     "Loading session summary failed", error_type=type(exc).__name__
                 )
                 session_summary = ""
+            observation.mark("summary_load_end", clock=monotonic)
             async with self:
                 if not self._owns_request(request):
                     observation.finish("cancelled", "cancelled", monotonic())
                     return
             execution_started_at = monotonic()
-            events = get_workflow().stream_with_tokens(
+            observation.mark("workflow_start", execution_started_at)
+            if observation.measurement is not None:
+                observation.measurement.update(
+                    turn_id=turn.turn_id,
+                    workflow_started_at=execution_started_at,
+                )
+            workflow = (
+                get_workflow() if submit_services is None else submit_services.workflow
+            )
+            events = workflow.stream_with_tokens(
                 user_message=user_message,
                 message_history=message_history,
                 recursion_limit=RECURSION_LIMIT,
@@ -1128,6 +1164,11 @@ class AppState(rx.State):
                 session_summary=session_summary,
                 turn_context=admission.context,
                 execution_started_at=execution_started_at,
+                **(
+                    {"evaluation_observer": submit_services.observer}
+                    if submit_services is not None
+                    else {}
+                ),
             )
             artifacts: list[GraphArtifact] = []
             outcome, status = await self._consume_workflow(
@@ -1139,7 +1180,13 @@ class AppState(rx.State):
                 limit_service.settings.workflow_timeout_seconds,
                 observation,
             )
-            await self._resolve_turn_note_previews(request, turn.turn_id)
+            if submit_services is None:
+                await self._resolve_turn_note_previews(request, turn.turn_id)
+            else:
+                submit_services.observer.retain_admission(turn.turn_id, self.messages)
+                await self._resolve_turn_note_previews(
+                    request, turn.turn_id, get_document=submit_services.get_document
+                )
             if policy and outcome in ("answer", "graph"):
                 await self._cache_completed_turn(
                     request, turn, policy, cache_prompt, artifacts
@@ -1175,7 +1222,37 @@ class AppState(rx.State):
                                 self._finish_execution(
                                     outcome, monotonic() - execution_started_at
                                 )
-                        await self._persist_current_session_snapshot(request)
+                                if observation.measurement is not None:
+                                    final_execution = self.executions[-1]
+                                    seen = set()
+                                    repeated_seconds = 0.0
+                                    for stage in final_execution.stages:
+                                        if (
+                                            stage.agent in seen
+                                            and stage.agent != "orchestrator"
+                                        ):
+                                            repeated_seconds += (
+                                                stage.duration_seconds or 0.0
+                                            )
+                                        seen.add(stage.agent)
+                                    observation.measurement.update(
+                                        execution=final_execution.model_dump(
+                                            mode="json"
+                                        ),
+                                        repeated_worker_seconds=repeated_seconds,
+                                    )
+                        observation.mark("persistence_start", clock=monotonic)
+                        try:
+                            if submit_services is None:
+                                await self._persist_current_session_snapshot(request)
+                            else:
+                                await self._persist_current_session_snapshot(
+                                    request, submit_services.memory
+                                )
+                        finally:
+                            observation.mark("persistence_end", clock=monotonic)
+                            if observation.measurement is not None:
+                                observation.measurement.pop("workflow_started_at", None)
                 finally:
                     try:
                         if admission is not None:
@@ -1202,7 +1279,7 @@ class AppState(rx.State):
                 self.error_message = message
 
     async def _resolve_turn_note_previews(
-        self, request: _ActiveRequest, turn_id: str
+        self, request: _ActiveRequest, turn_id: str, *, get_document=None
     ) -> None:
         async with self:
             if not self._owns_request(request):
@@ -1216,7 +1293,7 @@ class AppState(rx.State):
             return
         resolved = await asyncio.to_thread(
             lambda: {
-                message.response_id: _with_note_previews(message)
+                message.response_id: _with_note_previews(message, get_document)
                 for message in responses
             }
         )

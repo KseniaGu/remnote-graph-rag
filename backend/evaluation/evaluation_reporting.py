@@ -497,11 +497,50 @@ def _hash_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def registered_task_execution(folder: Path, records_sha256: str) -> tuple[dict, str]:
+    """Verify the registered task run that owns the selected canonical records."""
+    try:
+        payload = (folder / "manifest.json").read_bytes()
+        manifest = json.loads(payload)
+    except (FileNotFoundError, ValueError):
+        raise ValueError(
+            "original application source manifest is unavailable"
+        ) from None
+    digests = manifest.get("artifact_sha256", {}) if isinstance(manifest, dict) else {}
+    if (
+        not isinstance(digests, dict)
+        or not digests.get("task_observations.json")
+        or digests.get("runtime_records.jsonl") != records_sha256
+        or not is_evaluation_report_schema(manifest.get("report_schema_version"))
+        or manifest.get("status") != "completed"
+        or manifest.get("run_kind") != "live"
+    ):
+        raise ValueError("original application source is not a matching registered run")
+    return manifest, hashlib.sha256(payload).hexdigest()
+
+
+def storage_snapshot_identity(storage_dir: Path) -> str | None:
+    """Identify the manifests of the selected on-disk prepared storage."""
+    manifests = sorted(storage_dir.expanduser().resolve().glob("*manifest*.json"))
+    return (
+        "; ".join(f"{path.name}@sha256:{_hash_file(path)}" for path in manifests)
+        or None
+    )
+
+
 def _hash_json(value: Any) -> str:
     encoded = json.dumps(
         value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
     )
     return hashlib.sha256(encoded.encode()).hexdigest()[:24]
+
+
+def content_sha256(value: Any) -> str:
+    """Hash a JSON value independently of indentation and mapping order."""
+    encoded = json.dumps(
+        value, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def _redact(value: Any) -> Any:

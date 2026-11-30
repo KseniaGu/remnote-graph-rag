@@ -14,6 +14,7 @@ import re
 import sys
 import time
 from collections import Counter, deque
+from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,8 +32,10 @@ if str(ROOT_DIR) not in sys.path:
 from backend.evaluation.evaluation_reporting import (  # noqa: E402
     DEFAULT_EVALUATION_ROOT,
     allocate_run_dir,
+    content_sha256,
     register_completed_run,
     register_failed_run,
+    storage_snapshot_identity,
 )
 from backend.evaluation.retrieval_benchmark import (  # noqa: E402
     ActualEvidence,
@@ -122,6 +125,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--allow-invalid-benchmark-references",
         action="store_true",
         help="Continue retrieval even if benchmark evidence IDs are stale or unavailable.",
+    )
+    parser.add_argument(
+        "--comparison-setup",
+        type=Path,
+        help="Reviewed private setup JSON for a declared prepared-retrieval comparison.",
     )
     parser.add_argument(
         "--storage-dir",
@@ -479,15 +487,68 @@ def load_storage_reference_data(storage_dir: Path) -> dict[str, Any]:
     }
 
 
-def storage_snapshot_identity(storage_dir: Path) -> str | None:
-    """Returns stable identities for prepared-storage manifests."""
-    manifests = sorted(storage_dir.expanduser().resolve().glob("*manifest*.json"))
-    if not manifests:
-        return None
-    return "; ".join(
-        f"{path.name}@sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}"
-        for path in manifests
-    )
+def declared_retrieval_setup(
+    path, storage_dir, snapshot, embedder, settings, cases, contract_sha256
+):
+    """Verify selected snapshot and encoder identities outside the retrieval timer."""
+    setup = json.loads(path.read_bytes())
+    keys = {"plan_sha256", "environment", "corpus", "index_generation"}
+    if any(
+        not isinstance(setup.get(key), str)
+        or len(setup[key]) != 64
+        or any(char not in "0123456789abcdef" for char in setup[key])
+        for key in keys
+    ):
+        raise ValueError("comparison setup requires reviewed SHA-256 identities")
+    name = setup.get("index_manifest")
+    snapshot_digests = {
+        item.rpartition("@sha256:")[0]: item.rpartition("@sha256:")[2]
+        for item in (snapshot or "").split("; ")
+        if "@sha256:" in item
+    }
+    if not isinstance(name, str) or name not in snapshot_digests or not embedder:
+        raise ValueError("declared index manifest or query embedder is unverified")
+    payload = (storage_dir / name).read_bytes()
+    index = json.loads(payload)
+    if (
+        hashlib.sha256(payload).hexdigest() != snapshot_digests[name]
+        or index.get("embedder_identity") != embedder
+        or index.get("corpus_sha256") != setup["corpus"]
+        or index.get("index_generation_sha256") != setup["index_generation"]
+    ):
+        raise ValueError(
+            "declared index does not verify query encoder, corpus, and generation"
+        )
+    if setup.get("cache_state") not in {"cold", "warm"}:
+        raise ValueError("declared retrieval comparison needs an observed cache state")
+    case_contracts = []
+    for case in sorted(cases, key=lambda item: (item.mode, item.id)):
+        contract = asdict(case)
+        # Ranked relevance annotations belong to the selected snapshot.
+        del contract["context_relevance"]
+        case_contracts.append(contract)
+    label_review = setup.get("label_review") or {}
+    verified_snapshots = sorted(snapshot_digests.values())
+    return {
+        "comparison_plan_sha256": setup["plan_sha256"],
+        "comparison_controls": {
+            key: setup[key]
+            for key in ("environment", "corpus", "index_generation", "cache_state")
+        }
+        | {
+            "case_set": content_sha256(case_contracts),
+            "settings": content_sha256(settings),
+            "index_embedder_sha256": embedder["sha256"],
+            "verified_storage_manifest_sha256": verified_snapshots,
+            "offered_concurrency": 1,
+            "timing_boundary": "prepared_retrieval_call",
+            "label_snapshot_verified": (
+                label_review.get("status") == "reviewed"
+                and label_review.get("benchmark_sha256") == contract_sha256
+                and label_review.get("storage_manifest_sha256") == verified_snapshots
+            ),
+        },
+    }
 
 
 def load_source_metadata_by_id(path: Path) -> dict[str, dict[str, Any]]:
@@ -1209,6 +1270,17 @@ def run_benchmark(
                 reason = "reranker disposition unavailable"
             observation["comparison_measurement_valid"] = reason is None
             observation["comparison_measurement_reason"] = reason
+        elif getattr(args, "comparison_setup", None):
+            observation["effective_reranker_mode"] = "not_invoked"
+            observation["comparison_measurement_valid"] = (
+                not actual.retrieval_error
+                and observation["retrieval_seconds"] is not None
+            )
+            observation["comparison_measurement_reason"] = (
+                None
+                if observation["comparison_measurement_valid"]
+                else "retrieval failed or timing unavailable"
+            )
         else:
             observation["comparison_measurement_valid"] = None
             observation["comparison_measurement_reason"] = (
@@ -1327,6 +1399,14 @@ def build_manifest(
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.comparison_setup and (
+        args.debug_default_queries or args.validate_references_only
+    ):
+        print(
+            "Comparison setup requires a scored prepared-retrieval run.",
+            file=sys.stderr,
+        )
+        return 2
     output_dir: Path | None = None
     retrieval_inputs = {
         "storage_backend": "local",
@@ -1393,6 +1473,24 @@ def main(argv: list[str] | None = None) -> int:
             retrieval_inputs["embedder_identity"] = local_embedder_identity(
                 embedder_path
             )
+            comparison = {}
+            if args.comparison_setup:
+                if not reference_report.passed:
+                    raise ValueError(
+                        "comparison setup requires verified benchmark references"
+                    )
+                comparison = declared_retrieval_setup(
+                    args.comparison_setup,
+                    args.storage_dir,
+                    retrieval_inputs["storage_snapshot"],
+                    retrieval_inputs["embedder_identity"],
+                    summarize_search_settings(indexer.kg_search_settings)
+                    | {
+                        "reranker_settings": summarize_reranker_settings(),
+                    },
+                    benchmark_cases,
+                    retrieval_inputs["benchmark_contract_sha256"],
+                )
             results, metadata = run_benchmark(
                 indexer,
                 args,
@@ -1403,6 +1501,17 @@ def main(argv: list[str] | None = None) -> int:
                 reference_report=reference_report,
                 observed_storage_snapshot=retrieval_inputs["storage_snapshot"],
             )
+            if (
+                args.comparison_setup
+                and storage_snapshot_identity(args.storage_dir)
+                != retrieval_inputs["storage_snapshot"]
+            ):
+                raise ValueError("selected storage manifests changed during retrieval")
+            if args.comparison_setup:
+                comparison["artifact_sha256"] = {
+                    name: hashlib.sha256((output_dir / name).read_bytes()).hexdigest()
+                    for name in ("case_results.jsonl", "actual_evidence.jsonl")
+                }
             summary = metadata["summary"]
             if args.write_relevance_review is not None:
                 from backend.workflows.agents.retrieval_access import (
@@ -1438,7 +1547,7 @@ def main(argv: list[str] | None = None) -> int:
                     "benchmark_schema_version": "retrieval-benchmark-v1",
                     "retrieval_inputs": retrieval_inputs,
                 },
-                metadata={**metadata, **retrieval_inputs},
+                metadata={**metadata, **retrieval_inputs, **comparison},
             )
             print("Retrieval benchmark complete.")
             print(f"- Summary: {output_dir / 'summary.md'}")

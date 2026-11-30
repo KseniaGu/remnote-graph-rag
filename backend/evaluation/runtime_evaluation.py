@@ -306,6 +306,7 @@ class ProviderObservation(StrictModel):
     configured_model: str = ""
     run_id: str = ""
     node: str = ""
+    role: str = Field(default="", exclude_if=lambda value: not value)
     provider: str = ""
     model: str = ""
     status: str = "success"
@@ -513,6 +514,22 @@ class RuntimeRecord(StrictModel):
     usage: RuntimeUsage = Field(default_factory=RuntimeUsage)
     provenance: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="before")
+    @classmethod
+    def preserve_explicit_population(cls, value: Any) -> Any:
+        if not isinstance(value, dict) or "evidence_population" not in value:
+            return value
+        payload = value.copy()
+        population = payload.pop("evidence_population")
+        provenance = payload.get("provenance", {})
+        if (
+            not isinstance(provenance, dict)
+            or provenance.get("evidence_population", population) != population
+        ):
+            raise ValueError("conflicting evidence population")
+        payload["provenance"] = {**provenance, "evidence_population": population}
+        return payload
+
     @field_validator("schema_version", mode="before")
     @classmethod
     def normalize_schema_version(cls, value: Any) -> str:
@@ -570,6 +587,9 @@ class SemanticJudgeResult(StrictModel):
     repetition: int
     dimension: str
     rubric_version: str = JUDGE_RUBRIC_VERSION
+    source_observation_sha256: str | None = None
+    delivery_sha256: str | None = None
+    admitted_evidence_sha256: str | None = None
     framework: str = "openevals"
     judge_provider: str
     judge_model: str

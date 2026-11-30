@@ -1,0 +1,236 @@
+"""Allowlisted application-side evidence for an explicitly selected review turn."""
+
+import json
+import os
+import re
+
+from langchain_core.messages import BaseMessage, ToolMessage
+from langchain_core.utils.function_calling import convert_to_openai_tool
+
+from backend.evaluation.runtime_evaluation import SECRET_KEY_PARTS
+
+_MAX_BYTES = 128_000
+_SECRET = re.compile(r"(?i)\b(?:sk-[a-z0-9_-]{8,}|bearer\s+[a-z0-9._+-]{8,})")
+_SENSITIVE_KEYS = {"reasoning", "thinking", "reasoning_content", "chain_of_thought"}
+_SETTINGS = {
+    "model_name",
+    "provider",
+    "prompt_version",
+    "temperature",
+    "max_tokens",
+    "top_p",
+    "request_timeout",
+    "reasoning",
+}
+
+
+_ROLE_NAMES = (
+    "orchestrator",
+    "retriever",
+    "researcher",
+    "analyst",
+    "mentor",
+    "visualizer",
+)
+_RUNNABLE_ROLES = (
+    *(role for role in _ROLE_NAMES if role != "researcher"),
+    "researcher_with_tools",
+    "researcher_structured",
+)
+
+
+def _bindings(runnable):
+    """Inspect the loaded runnable bindings without calling the model."""
+    pending, seen, result = [runnable], set(), []
+    while pending:
+        item = pending.pop()
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        kwargs = getattr(item, "kwargs", None)
+        if isinstance(kwargs, dict):
+            bound = {
+                key: kwargs[key]
+                for key in ("tools", "tool_choice", "response_format", "provider")
+                if key in kwargs
+            }
+            if bound:
+                result.append(bound)
+        pending.append(getattr(item, "bound", None))
+        for name in ("steps", "steps__"):
+            steps = getattr(item, name, None)
+            if isinstance(steps, dict):
+                pending.extend(steps.values())
+            elif isinstance(steps, (tuple, list)):
+                pending.extend(steps)
+    return result
+
+
+def effective_role_configuration(workflow):
+    """Return the loaded prompt templates, model parameters, and tool definitions."""
+    prompts = getattr(workflow, "prompts", None) or {}
+    settings = getattr(workflow, "models_settings", None)
+    models = {}
+    for role in _ROLE_NAMES:
+        model = getattr(settings, role, None)
+        variants = (
+            {
+                f"{role}_{mode}": getattr(model, mode, None)
+                for mode in ("with_tools", "structured")
+            }
+            if role == "researcher"
+            else {role: model}
+        )
+        for name, variant in variants.items():
+            if not hasattr(variant, "model_dump"):
+                continue
+            fields = variant.model_dump(mode="json", include=_SETTINGS)
+            reasoning = fields.pop("reasoning", None)
+            if isinstance(reasoning, dict):
+                reasoning = {
+                    key: value
+                    for key, value in reasoning.items()
+                    if key in {"effort", "max_tokens", "exclude", "enabled"}
+                }
+            fields["reasoning_settings"] = reasoning
+            models[name] = fields
+    tools = getattr(workflow, "tools", None) or {}
+    return (
+        {role.name: prompt for role, prompt in prompts.items()},
+        models,
+        [convert_to_openai_tool(tool) for tool in tools.values()],
+    )
+
+
+def _review_value(value):
+    if isinstance(value, BaseMessage):
+        result = {"role": value.type, "content": value.content}
+        if getattr(value, "tool_calls", None):
+            result["tool_calls"] = value.tool_calls
+        if isinstance(value, ToolMessage) and value.artifact is not None:
+            result["artifact"] = value.artifact
+        if isinstance(result["content"], list):
+            result["content"] = [
+                block
+                for block in result["content"]
+                if isinstance(block, str)
+                or (
+                    isinstance(block, dict)
+                    and block.get("type") in {"text", "tool_call", "tool_result"}
+                )
+            ]
+            if len(result["content"]) != len(value.content):
+                result["non_visible_blocks_omitted"] = True
+        return result
+    if isinstance(value, (tuple, list)):
+        return [_review_value(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _review_value(item) for key, item in value.items()}
+    return value
+
+
+def _sensitive(value):
+    if isinstance(value, dict):
+        keys = [key.casefold() for key in value]
+        return (
+            bool(_SENSITIVE_KEYS.intersection(keys))
+            or any(part in key for key in keys for part in SECRET_KEY_PARTS)
+            or any(_sensitive(item) for item in value.values())
+        )
+    if isinstance(value, list):
+        return any(_sensitive(item) for item in value)
+    if isinstance(value, str):
+        return bool(
+            _SECRET.search(value)
+            or re.search(
+                r'(?i)"(?:reasoning|thinking|reasoning_content|authorization|api_key|password|access_token|secret)"\s*:',
+                value,
+            )
+        )
+    return False
+
+
+class ApplicationReview:
+    """Retain exact selected fields within a bounded local application record."""
+
+    def __init__(self):
+        self.data = {
+            "schema_version": "application-case-review-v1",
+            "boundary": "reflex_application_and_langchain_callbacks",
+            "provider_template": {"availability": "unavailable"},
+            "events": [],
+        }
+        self.bytes_left = _MAX_BYTES
+        self.secrets = [
+            value
+            for key, value in os.environ.items()
+            if len(value) >= 8
+            and any(
+                token in key.lower() for token in ("key", "token", "secret", "password")
+            )
+        ]
+
+    def field(self, value):
+        if value is None:
+            return {"availability": "unavailable"}
+        try:
+            projected = _review_value(value)
+            encoded = json.dumps(projected, ensure_ascii=False, allow_nan=False)
+            if _sensitive(projected) or any(
+                secret in encoded for secret in self.secrets
+            ):
+                return {"availability": "omitted_sensitive"}
+            size = len(encoded.encode())
+            if size > self.bytes_left:
+                return {"availability": "omitted_size_limit"}
+            self.bytes_left -= size
+            return {"availability": "captured", "value": projected}
+        except (TypeError, ValueError, RecursionError, AttributeError):
+            return {"availability": "unavailable"}
+
+    def configure(self, workflow):
+        try:
+            prompts, models, tools = effective_role_configuration(workflow)
+        except (TypeError, ValueError, AttributeError):
+            prompts = models = tools = None
+        self.data["effective_prompts"] = self.field(prompts or None)
+        self.data["effective_model_settings"] = self.field(models or None)
+        self.data["application_tool_definitions"] = self.field(tools or None)
+        self.data["role_bindings"] = {
+            role: self.field(_bindings(getattr(workflow, role, None)) or None)
+            for role in _RUNNABLE_ROLES
+        }
+
+    def observe(self, event):
+        kind, data = event.get("event"), event.get("data")
+        if not isinstance(data, dict):
+            return
+        if kind in {
+            "on_chat_model_start",
+            "on_chat_model_end",
+            "on_tool_start",
+            "on_tool_end",
+        }:
+            payload = data.get("input" if kind.endswith("start") else "output")
+        elif kind == "on_chain_end" and isinstance(data.get("output"), dict):
+            output = data["output"]
+            payload = {
+                key: output[key]
+                for key in ("next_step", "request_scope", "retrieval_status", "context")
+                if key in output
+            }
+            if not payload:
+                return
+        else:
+            return
+        if len(self.data["events"]) == 256:
+            self.data["event_limit_reached"] = True
+            return
+        self.data["events"].append(
+            {
+                "kind": kind,
+                "invocation": event.get("run_id"),
+                "name": event.get("name"),
+                "application_payload": self.field(payload),
+            }
+        )

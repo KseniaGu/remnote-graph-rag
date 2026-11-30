@@ -36,7 +36,11 @@ from backend.utils.chat_limits import (
     reset_current_chat_turn,
     set_current_chat_turn,
 )
-from backend.utils.chat_observations import record_stage, safe_reason
+from backend.utils.chat_observations import (
+    capture_tool_invocation,
+    record_stage,
+    safe_reason,
+)
 from backend.utils.chat_tracing import (
     AGENTS,
     TOOLS,
@@ -440,6 +444,7 @@ class ReflexLearnerWorkflow:
         session_summary: str = "",
         turn_context: ChatTurnContext | None = None,
         execution_started_at: float | None = None,
+        evaluation_observer=None,
     ) -> AsyncGenerator[WorkflowEvent, None]:
         """Streams observed node boundaries and reconciles model tokens with node outputs."""
         messages = self._convert_messages(message_history)
@@ -479,7 +484,11 @@ class ReflexLearnerWorkflow:
         failed = False
         node_failed = False
         observed = turn_context is not None and turn_context.observe_serving
-        trace = TraceCapture.sample(turn_context.turn_id) if observed else None
+        trace = (
+            TraceCapture.sample(turn_context.turn_id)
+            if observed and evaluation_observer is None
+            else None
+        )
         active_tools: dict[str, tuple[str, float]] = {}
         seen_tools: set[str] = set()
         unfinished: list[WorkflowEvent] = []
@@ -498,7 +507,9 @@ class ReflexLearnerWorkflow:
 
         def close_tool(run_id: str, outcome: StageOutcome) -> None:
             stage, started = active_tools.pop(run_id)
-            record_stage(turn_context, "tool", stage, outcome, monotonic() - started)
+            ended = monotonic()
+            capture_tool_invocation(turn_context, stage, outcome, started, ended)
+            record_stage(turn_context, "tool", stage, outcome, ended - started)
             if trace:
                 trace.close(run_id, outcome)
 
@@ -553,6 +564,14 @@ class ReflexLearnerWorkflow:
         turn_token = set_current_chat_turn(turn_context)
         try:
             self._ensure_initialized()
+            if evaluation_observer is not None:
+                evaluation_observer.start(
+                    user_message=user_message,
+                    message_history=message_history,
+                    session_summary=session_summary,
+                    thread_id=configurable["thread_id"],
+                    turn_context=turn_context,
+                )
             events = self._graph.astream_events(
                 initial_state, config=config, version="v2"
             )
@@ -560,6 +579,8 @@ class ReflexLearnerWorkflow:
                 async for event in events:
                     if not isinstance(event, dict):
                         continue
+                    if evaluation_observer is not None:
+                        evaluation_observer.observe(event)
                     event_type = event.get("event")
                     name = event.get("name")
                     run_id = event.get("run_id")
@@ -775,6 +796,8 @@ class ReflexLearnerWorkflow:
                 terminal_outcome = stage_outcome = "cancelled"
             raise
         except UserFacingChatError as exc:
+            if evaluation_observer is not None:
+                evaluation_observer.error = exc
             logger.warning(
                 "Workflow token stream stopped", reason=safe_reason(exc.reason)
             )
@@ -784,7 +807,9 @@ class ReflexLearnerWorkflow:
         except GraphRecursionError:
             logger.warning("Workflow exceeded recursion limit")
             error = {"message": ERROR_RECURSION_LIMIT, "reason": "recursion_limit"}
-        except Exception:
+        except Exception as exc:
+            if evaluation_observer is not None:
+                evaluation_observer.error = exc
             logger.error("Workflow token stream error", reason="workflow_error")
         finally:
             try:
@@ -823,6 +848,8 @@ def get_workflow() -> ReflexLearnerWorkflow:
 
 def resolve_response_evidence(
     evidence: ResponseEvidence | None,
+    *,
+    get_document=None,
 ) -> ResponseEvidence | None:
     """Resolve relationship references and backfill summaries for saved passages."""
     if evidence is None:
@@ -846,13 +873,15 @@ def resolve_response_evidence(
     if not references:
         return evidence
     try:
-        store = get_workflow()._get_document_store()
+        if get_document is None:
+            store = get_workflow()._get_document_store()
+
+            def get_document(chunk_id):
+                return store.get_document(chunk_id, raise_error=False)
+
         details = {
             source.chunk_id: source
-            for source in resolve_note_chunks(
-                lambda chunk_id: store.get_document(chunk_id, raise_error=False),
-                references,
-            )
+            for source in resolve_note_chunks(get_document, references)
             if source.excerpt or source.summary
         }
     except Exception as exc:

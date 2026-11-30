@@ -305,6 +305,8 @@ python scripts/evaluate.py retrieval \
 python scripts/build_evaluation_report.py "$RUN_A" --output-dir "$REPORT_DIR"
 python scripts/build_evaluation_report.py "$RUN_A/manifest.json" "$RUN_B" \
   --output-dir "$PAIR_REPORT_DIR"
+python scripts/build_evaluation_report.py "$RUN_A" "$RUN_B" \
+  --declaration "$DECLARATION" --output-dir "$PAIR_REPORT_DIR"
 ```
 
 The command reads only the selected directories or the run directories containing
@@ -318,8 +320,9 @@ identity before attaching a judge result. Older judge rows can remain unverified
 Fingerprints include relevant code, prompts, dependencies, checked contracts,
 effective settings and storage manifests. Retrieval adds the selected benchmark file hash, effective prepared-storage
 manifest identity and verified embedder content identity to its fingerprint.
-Paired retrieval deltas require matching embedder identities. An unavailable or
-different identity produces a side-by-side view with the reason recorded.
+Historical retrieval deltas require matching embedder identities. A declared
+comparison can evaluate a verified embedder change or supported runtime and
+judge treatments under matched controls. [Comparison and private review procedure](full_evaluation_report_runbook.md#declare-a-controlled-comparison)
 Runtime judge compatibility and lookup still use their existing fingerprint
 rules. Git revisions are provenance. Historical runs retain their original
 fingerprints and may lack explicit snapshot or contract fields.

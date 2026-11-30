@@ -84,10 +84,13 @@ class LearnerWorkflow:
         models_settings: ModelSettings,
         path_settings: PathSettings,
         storage_settings: StorageSettings,
-        tavily_settings: TavilySettings,
+        tavily_settings: TavilySettings | None,
         kg_search_settings: KnowledgeGraphSearchSettings,
         *,
         document_store_loader=None,
+        chat_limit_service=None,
+        prepared_indexer=None,
+        web_search_tool=None,
     ):
         """Initializes the learner workflow with all required settings.
 
@@ -101,19 +104,31 @@ class LearnerWorkflow:
         self.models_settings = models_settings
         self.path_settings = path_settings
         self.storage_settings = storage_settings
-        self.chat_limit_service = get_chat_limit_service()
+        self.chat_limit_service = chat_limit_service or get_chat_limit_service()
         self.chat_limits_settings = self.chat_limit_service.settings
 
         self.workflow = StateGraph(State)
 
         self.prompt_engine = PromptEngine(self.path_settings.prompts_dir)
-        self.search_engine = TavilyClient(
-            api_key=tavily_settings.api_key.get_secret_value()
-        )
+        self.search_engine = None
+        if web_search_tool is None:
+            if tavily_settings is None or tavily_settings.api_key is None:
+                raise ValueError("production web search requires Tavily settings")
+            self.search_engine = TavilyClient(
+                api_key=tavily_settings.api_key.get_secret_value()
+            )
 
         # Initialize knowledge graph, agents, and workflow nodes
-        self._init_graph(kg_search_settings, storage_settings, document_store_loader)
-        self._init_agents()
+        if prepared_indexer is None:
+            self._init_graph(
+                kg_search_settings, storage_settings, document_store_loader
+            )
+        else:
+            self.knowledge_graph_indexer = prepared_indexer
+        if web_search_tool is None:
+            self._init_agents()
+        else:
+            self._init_agents(web_search_tool=web_search_tool)
         self._init_nodes()
 
     def _init_graph(
@@ -189,7 +204,7 @@ class LearnerWorkflow:
                 "prepared storage before starting the application."
             ) from exc
 
-    def _init_agents(self):
+    def _init_agents(self, *, web_search_tool=None):
         """Initializes all agent models and tools.
 
         Sets up:
@@ -207,7 +222,8 @@ class LearnerWorkflow:
         limit_service = (
             getattr(self, "chat_limit_service", None) or get_chat_limit_service()
         )
-        web_search_tool = deep_web_research(self.search_engine, limit_service)
+        if web_search_tool is None:
+            web_search_tool = deep_web_research(self.search_engine, limit_service)
         visualizer_kb_search_tool = self._build_visualizer_tool()
         self.tools = {
             tool.name: tool

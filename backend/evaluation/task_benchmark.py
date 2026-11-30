@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import stat
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
@@ -12,9 +13,11 @@ from uuid import uuid4
 from pydantic import Field
 
 from backend.evaluation.evaluation_reporting import (
+    DEFAULT_EVALUATION_ROOT,
     TASK_RUN_CHECKPOINT,
     _hash_file,
     _write_json,
+    content_sha256,
     register_completed_run,
 )
 from backend.evaluation.learner_tasks import (
@@ -33,7 +36,12 @@ from backend.evaluation.learner_tasks import (
     score_turn,
     text_digest,
 )
+from backend.evaluation.request_guard import EvaluationGuard
 from backend.evaluation.runtime_evaluation import RuntimeRecord, RuntimeUsage
+from backend.utils.chat_limits import (
+    EvaluationBudgetUnavailable,
+    current_evaluation_budget,
+)
 from backend.workflows.presentation import (
     GraphArtifact,
     GraphEdge,
@@ -52,7 +60,28 @@ StopReason = Literal[
     "no_matching_prior_delivery_branch",
     "execution_interrupted",
     "unsupported_scripted_branch",
+    "provider_capacity_stop",
 ]
+
+
+class GeneratedTaskSetup(StrictModel):
+    """Reviewed, private identities for an authorized application delivery adapter."""
+
+    comparison_plan_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    storage_snapshot: str
+    storage_backend: Literal["local", "remote"]
+    environment: str = Field(pattern=r"^[0-9a-f]{64}$")
+    prompts: str = Field(pattern=r"^[0-9a-f]{64}$")
+    settings: str = Field(pattern=r"^[0-9a-f]{64}$")
+    tools: str = Field(pattern=r"^[0-9a-f]{64}$")
+    evidence_semantics: str = Field(pattern=r"^[0-9a-f]{64}$")
+    routing_policy: str = Field(pattern=r"^[0-9a-f]{64}$")
+    verified_storage_manifest_sha256: list[str] = Field(min_length=1)
+    cache_state: Literal["warm", "cold", "cached", "replayed"]
+    timing_boundary: Literal["reflex_application", "reflex_browser"]
+    task_ids: list[str] = Field(min_length=1)
+    approved_review_turn_ids: list[str] = Field(default_factory=list)
+    synthetic_application: bool = False
 
 
 class UnsupportedScriptedBranch(ValueError):
@@ -85,7 +114,11 @@ def displayed_messages(observation: Observation) -> list[Message]:
         agent="",
         timestamp=FIXED_TIME,
     )
-    return [prompt, observation.response] if observation.response else [prompt]
+    return [
+        prompt,
+        *observation.earlier_responses,
+        *([observation.response] if observation.response else []),
+    ]
 
 
 def scripted_turn(
@@ -306,15 +339,26 @@ def summarize_run(suite: TaskSuite, run: TaskRun) -> dict:
             "planned": len(rows),
         }
 
+    generated = run.evidence_population == "generated_response"
+    application_observed = generated or any(
+        observation.runtime.provenance.get("timing_boundary") == "reflex_application"
+        for observation in run.observations
+    )
     return {
         "schema_version": "learner-task-summary-v1",
         "suite_version": suite.version,
         "branch_policy": suite.branch_policy,
         "evidence_population": run.evidence_population,
-        "response_origin": "scripted",
-        "semantic_assessment": "scripted_only",
-        "execution_boundary": "finalized_presentation_fixture",
-        "fixture_controls": ["tool_observations", "response_and_artifact"],
+        "response_origin": "generated" if generated else "scripted",
+        "semantic_assessment": "requires_reviewed_grades"
+        if generated
+        else "scripted_only",
+        "execution_boundary": "finalized_application_presentation"
+        if application_observed
+        else "finalized_presentation_fixture",
+        "fixture_controls": ["tool_observations"]
+        if generated
+        else ["tool_observations", "response_and_artifact"],
         "collection_status": run.status,
         "tasks": coverage(task_rows),
         "turns": coverage(turn_rows),
@@ -328,19 +372,55 @@ def run_task_benchmark(
     *,
     suite: TaskSuite | None = None,
     execute: Callable[[TaskSuite, Turn, Submission], Observation] | None = None,
+    generated_setup: GeneratedTaskSetup | None = None,
+    private_scratch: Path | None = None,
 ) -> dict:
     """Claim a fresh directory and checkpoint each finalized turn before the next submit."""
     suite = suite or load_task_suite()
     runtime_scenarios(suite)  # Validate inherited expectations before claiming output.
-    fixture_bytes = FIXTURES.read_bytes()
-    fixtures = json.loads(fixture_bytes)
-    population = "scripted_benchmark" if execute is None else "fault_injection"
+    guard = current_evaluation_budget() if generated_setup is not None else None
+    if generated_setup is not None:
+        _require_private_task_output(output, generated_setup, private_scratch)
+        if (
+            execute is None
+            or not isinstance(guard, EvaluationGuard)
+            or not guard.active
+            or guard.max_web_attempts != 0
+            or guard.attempts != 0
+        ):
+            raise EvaluationBudgetUnavailable(
+                "generated tasks require a fresh active zero-search evaluation guard and a delivery adapter"
+            )
+        fixtures = None
+        fixture_digest = generated_setup.tools
+        population = (
+            "fault_injection"
+            if generated_setup.synthetic_application
+            else "generated_response"
+        )
+        if not set(generated_setup.task_ids) <= {task.id for task in suite.tasks}:
+            raise ValueError("unknown task in generated evaluation selection")
+        selected_turns = {
+            turn.id
+            for task in suite.tasks
+            if task.id in generated_setup.task_ids
+            for turn in task.turns
+        }
+        if not set(generated_setup.approved_review_turn_ids) <= selected_turns:
+            raise ValueError(
+                "private review approval names a turn outside the selected tasks"
+            )
+    else:
+        fixture_bytes = FIXTURES.read_bytes()
+        fixtures = json.loads(fixture_bytes)
+        fixture_digest = hashlib.sha256(fixture_bytes).hexdigest()
+        population = "scripted_benchmark" if execute is None else "fault_injection"
     output.mkdir(parents=True, exist_ok=False, mode=0o700)
     checkpoint = output / TASK_RUN_CHECKPOINT
     run = TaskRun(
         evidence_population=population,
         contract_sha256=contract_digest(suite),
-        fixture_sha256=text_digest(fixture_bytes.decode()),
+        fixture_sha256=fixture_digest,
     )
 
     def save():
@@ -349,6 +429,8 @@ def run_task_benchmark(
     save()
     try:
         for task in suite.tasks:
+            if generated_setup is not None and task.id not in generated_setup.task_ids:
+                continue
             session, messages, prior = str(uuid4()), [], None
             for index, turn in enumerate(task.turns):
                 submission = make_submission(
@@ -365,6 +447,7 @@ def run_task_benchmark(
                     break
                 run.in_flight = submission
                 save()
+                attempts_before = guard.attempts if guard is not None else 0
                 try:
                     observation = (
                         execute(suite, turn, submission)
@@ -377,15 +460,44 @@ def run_task_benchmark(
                         run.stops[remaining.id] = "unsupported_scripted_branch"
                     save()
                     break
-                if observation.submission != submission:
+                actual_submit = observation.submission
+                expected_submit = submission
+                if guard is not None:
+                    expected_submit = submission.model_copy(
+                        update={
+                            "presentation_turn_id": actual_submit.presentation_turn_id,
+                            "thread_id": actual_submit.thread_id,
+                        }
+                    )
+                if actual_submit != expected_submit:
                     raise ValueError(
                         "returned observation does not match submitted turn"
+                    )
+                if guard is not None and (
+                    observation.population != population
+                    or observation.runtime.usage.provider_attempts
+                    != guard.attempts - attempts_before
+                    or observation.delivery_capture != "captured"
+                ):
+                    raise EvaluationBudgetUnavailable(
+                        "generated delivery or reservation accounting could not be reconciled"
                     )
                 observation = Observation.model_validate(
                     {**observation.model_dump(), "population": population}
                 )
                 run.observations.append(observation)
                 run.in_flight = None
+                if guard is not None and any(
+                    failure.code
+                    in {"ai_service_capacity", "provider_capacity", "http_429"}
+                    for failure in observation.runtime.failures
+                ):
+                    for remaining in task.turns[index + 1 :]:
+                        run.stops[remaining.id] = "provider_capacity_stop"
+                    save()
+                    raise EvaluationBudgetUnavailable(
+                        "generated run stopped at provider capacity"
+                    )
                 save()
                 messages.extend(displayed_messages(observation))
                 prior = observation
@@ -401,16 +513,42 @@ def run_task_benchmark(
     summary = summarize_run(suite, run)
     _write_json(output / OBSERVATIONS, run.model_dump(mode="json"))
     _write_json(output / SUMMARY, summary)
+    metadata = {
+        "evidence_population": population,
+        "task_contract_sha256": run.contract_sha256,
+        "artifact_sha256": {
+            name: _hash_file(output / name) for name in (OBSERVATIONS, SUMMARY)
+        },
+    }
+    if generated_setup is not None:
+        metadata.update(
+            _write_generated_comparison_inputs(
+                output, suite, run, summary, generated_setup
+            )
+        )
+        metadata["artifact_sha256"].update(
+            {
+                name: _hash_file(output / name)
+                for name in ("runtime_records.jsonl", "case_results.jsonl")
+            }
+        )
     register_completed_run(
         output,
-        run_kind="task_benchmark" if execute is None else "task_regression",
+        run_kind="live"
+        if generated_setup is not None
+        else "task_benchmark"
+        if execute is None
+        else "task_regression",
         invocation={"suite": suite.version, "evidence_population": population},
         configuration={
             "execution_boundary": summary["execution_boundary"],
-            "response_origin": "scripted",
-            "provider_attempts_authorized": 0,
+            "response_origin": summary["response_origin"],
+            "provider_attempts_authorized": guard.max_attempts
+            if guard is not None
+            else 0,
             "search_attempts_authorized": 0,
             "judge_attempts_authorized": 0,
+            **({"evaluation_guard": guard.provenance()} if guard is not None else {}),
         },
         fixture_inputs={
             "contracts": run.contract_sha256,
@@ -418,16 +556,148 @@ def run_task_benchmark(
             "branch_policy": suite.branch_policy,
             "population": population,
         },
-        metadata={
-            "evidence_population": population,
-            "task_contract_sha256": run.contract_sha256,
-            "artifact_sha256": {
-                name: _hash_file(output / name) for name in (OBSERVATIONS, SUMMARY)
-            },
-        },
+        metadata=metadata,
     )
     checkpoint.unlink()
     return {**summary, "registered": True}
+
+
+def _require_private_task_output(output, setup, private_scratch):
+    directory = output.resolve()
+    evaluation_root = DEFAULT_EVALUATION_ROOT.absolute()
+    if directory.is_relative_to(evaluation_root):
+        return
+    if directory.is_relative_to(
+        Path("/tmp").resolve()
+    ) and not directory.is_relative_to(evaluation_root.parents[1].resolve()):
+        if setup.synthetic_application:
+            return
+        if private_scratch is not None:
+            scratch = private_scratch.resolve()
+            if (
+                directory != scratch
+                and directory.is_relative_to(scratch)
+                and scratch.is_dir()
+                and not stat.S_IMODE(scratch.stat().st_mode) & 0o077
+            ):
+                return
+    raise ValueError(
+        "generated task output requires excluded evaluation storage or approved private scratch"
+    )
+
+
+def _write_generated_comparison_inputs(output, suite, run, summary, setup):
+    """Project finalized task turns into the canonical runtime pairing inputs."""
+    policy = content_sha256(suite.branch_policy)
+    scores = {row["turn_id"]: row for row in summary["turn_results"]}
+    with (
+        (output / "runtime_records.jsonl").open("x", encoding="utf-8") as records,
+        (output / "case_results.jsonl").open("x", encoding="utf-8") as cases,
+    ):
+        for observation in run.observations:
+            submit = observation.submission
+            score = scores[submit.turn_id]
+            runtime = observation.runtime.model_dump(mode="json")
+            rendered_evidence = (
+                observation.response.evidence.model_dump(mode="json")
+                if observation.response and observation.response.evidence
+                else None
+            )
+            admitted_evidence = (
+                observation.admitted_response_evidence
+                if runtime["provenance"].get("timing_boundary") == "reflex_application"
+                else rendered_evidence
+            )
+            graph_evidence = (
+                [
+                    source.model_dump(mode="json")
+                    for source in observation.artifact.sources
+                ]
+                if observation.artifact
+                else None
+            )
+            runtime["provenance"].update(
+                evidence_population=observation.population,
+                episode_branch={
+                    "task": submit.task_id,
+                    "branch": submit.branch,
+                    "policy_sha256": policy,
+                    "response_dependent": submit.source_turn_id is not None,
+                    "scoring_intent_sha256": content_sha256(
+                        [run.contract_sha256, submit.turn_id, submit.branch]
+                    ),
+                },
+                delivery_sha256=content_sha256(
+                    [
+                        observation.response.model_dump(mode="json")
+                        if observation.response
+                        else None,
+                        observation.artifact.model_dump(mode="json")
+                        if observation.artifact
+                        else None,
+                    ]
+                ),
+                admitted_evidence_sha256=content_sha256(
+                    [admitted_evidence, graph_evidence]
+                ),
+                task_observation_sha256=content_sha256(
+                    observation.model_dump(mode="json")
+                ),
+            )
+            records.write(json.dumps(runtime, ensure_ascii=False) + "\n")
+            cases.write(
+                json.dumps(
+                    {
+                        **{
+                            key: runtime[key]
+                            for key in (
+                                "run_id",
+                                "scenario_id",
+                                "scenario_version",
+                                "repetition",
+                                "source_mode",
+                            )
+                        },
+                        "passed": {"pass": True, "fail": False}.get(score["verdict"]),
+                        "checks": score["checks"],
+                        "failure_types": [
+                            failure.code for failure in observation.runtime.failures
+                        ],
+                        "metrics": score["native_metrics"],
+                    }
+                )
+                + "\n"
+            )
+    controls = setup.model_dump(
+        exclude={
+            "comparison_plan_sha256",
+            "storage_snapshot",
+            "storage_backend",
+            "task_ids",
+            "approved_review_turn_ids",
+            "synthetic_application",
+        }
+    )
+    controls.update(
+        branch_policy=policy,
+        offered_concurrency=1,
+        case_set=content_sha256(
+            [
+                turn.id
+                for task in suite.tasks
+                if task.id in setup.task_ids
+                for turn in task.turns
+            ]
+        ),
+    )
+    return {
+        "scenario_contract_sha256": run.contract_sha256,
+        "comparison_plan_sha256": setup.comparison_plan_sha256,
+        "comparison_controls": controls,
+        "storage_snapshot": setup.storage_snapshot,
+        "storage_backend": setup.storage_backend,
+        "comparison_fixture": setup.synthetic_application,
+    }
 
 
 def read_task_run(output: Path, suite: TaskSuite | None = None) -> dict:
@@ -451,7 +721,8 @@ def read_task_run(output: Path, suite: TaskSuite | None = None) -> dict:
         manifest = json.loads(manifest_path.read_bytes())
         if (
             manifest.get("status") != "completed"
-            or manifest.get("run_kind") not in {"task_benchmark", "task_regression"}
+            or manifest.get("run_kind")
+            not in {"task_benchmark", "task_regression", "live"}
             or manifest.get("artifact_sha256", {}).get(OBSERVATIONS)
             != hashlib.sha256(data).hexdigest()
         ):

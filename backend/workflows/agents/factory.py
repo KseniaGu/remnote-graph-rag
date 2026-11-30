@@ -27,6 +27,18 @@ from backend.utils.common_funcs import get_logger
 logger = get_logger(WORKFLOW_LOGGING)
 
 
+class _FixedOpenRouter(ChatOpenRouter):
+    """Keep the evaluation provider restriction on structured and tool bindings."""
+
+    def bind(self, **kwargs):
+        if "provider" in kwargs:
+            kwargs["provider"] = {
+                **(kwargs["provider"] or {}),
+                **self.openrouter_provider,
+            }
+        return super().bind(**kwargs)
+
+
 # Sidecar is too much, let it be simple approach for now
 class GoogleAuthAsyncClient(httpx.AsyncClient):
     def __init__(self, target_audience: str, **kwargs):
@@ -98,11 +110,22 @@ class AgentsFactory:
                 client=sync_client,
                 async_client=async_client,
             )
-            return ChatOpenRouter(
+            selected_provider = getattr(evaluation_budget, "fixed_provider", None)
+            adapter, route = ChatOpenRouter, {}
+            if selected_provider:
+                adapter = _FixedOpenRouter
+                route = {
+                    "openrouter_provider": {
+                        "only": [selected_provider],
+                        "allow_fallbacks": False,
+                    }
+                }
+            return adapter(
                 model=model_settings.model_name,
                 api_key=api_key,
                 client=client,
                 max_retries=0,
+                **route,
                 **model_settings.openrouter_chat_params(),
             )
 

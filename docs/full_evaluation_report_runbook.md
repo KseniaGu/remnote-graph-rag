@@ -148,6 +148,8 @@ or an explicitly reviewed records file.
 python scripts/build_evaluation_report.py "$RUN_A" --output-dir "$REPORT_DIR"
 python scripts/build_evaluation_report.py "$RUN_A/manifest.json" "$RUN_B" \
   --output-dir "$PAIR_REPORT_DIR"
+python scripts/build_evaluation_report.py "$RUN_A" "$RUN_B" \
+  --declaration "$DECLARATION" --output-dir "$PAIR_REPORT_DIR"
 ```
 
 `comparison.json` uses schema `evaluation-comparison-v1`. `comparison.md`
@@ -166,7 +168,7 @@ failed runs, interrupted checkpoints, and measured failures have distinct
 representations. Token usage per observation and run-level attempt reservations
 are separate.
 
-Two-arm pairing requires matching retrieval content identity, storage snapshot,
+Historical retrieval pairing requires matching content identity, storage snapshot,
 benchmark contract, case mode, and verified embedder identity. The private
 retrieval manifest records the selected local model path and a SHA-256 over its
 file names and contents, including configuration, weights, and tokenizer files
@@ -177,11 +179,147 @@ missing or different identity yields an exploratory side-by-side report with
 an explicit reason. Relevant scores also require matching label
 snapshot evidence. Known invalid reranker observations suppress deltas. Latency
 deltas require the same reported timing boundary. Right minus left is the
-reported direction. Runtime, judge, and unresolved historical populations are
+reported direction. Without a declaration, runtime, judge, and unresolved historical populations are
 exploratory side-by-side views with a recorded limitation. Claims about
 retrieval sufficiency, answer completeness, faithfulness, conversation
 relevance, and pedagogy require their own evidence or rubric. The saved judge
 metric `conversational_continuity` retains its original rubric key.
+
+### Declare a controlled comparison
+
+Before collecting either arm, save a private plan with `schema_version` set
+to `evaluation-comparison-declaration-v1`, `kind` set to `runtime`, `retrieval`,
+or `judge`, an explicit `question`, and a `treatment` containing `field`,
+`left`, and `right`. Supply distinct expected SHA-256 identities for the
+treatment. Hash the plan using `content_sha256` from
+`backend.evaluation.evaluation_reporting` and record it as
+`comparison_plan_sha256` in each arm when it is collected. After registration
+add the ordered `arms` list to the declaration. Each entry contains
+`manifest_sha256` and the `artifacts` map of canonical filenames to SHA-256
+byte digests. An explicit one-arm report emits both digests.
+
+| Pair | Supported treatment fields | Required controls |
+| --- | --- | --- |
+| Generated runtime | `prompts`, `serving_identity`, `routing_policy` | Match contract, case set, environment, effective settings, fixture tools, branch policy, evidence semantics and selected storage. Fixed routes require configured and observed serving identities with fallbacks disabled. `openrouter/free` is eligible for routing-policy comparisons only and needs observed routing. |
+| Prepared retrieval | `embedder_identity` | Match contract, case set, environment, effective retrieval and reranker settings, corpus and index generation procedure. Verify query/index compatibility for each arm. A changed snapshot needs reviewed label correspondence. |
+| Saved judge | `judge_model`, `judge_settings`, or app `prompts` | Match app controls, rubric for the reported dimension, judge settings and identity unless treated, and reviewed human labels. Judge treatments require identical saved source executions. App treatment judgments bind to their own execution, final delivery and admitted evidence. |
+
+For retrieval, the private `--comparison-setup` JSON supplies `plan_sha256`,
+`environment`, `corpus`, `index_generation`, `index_manifest` and
+`cache_state`. The selected snapshot manifest records the verified
+`embedder_identity`, `corpus_sha256` and `index_generation_sha256`. The
+collector checks those values against the selected snapshot and query encoder
+outside the timed calls. Label-dependent deltas also require a detached
+`label_review` in the setup for each arm. Record `status` as `reviewed`,
+`benchmark_sha256` for the selected case file, and the sorted
+`storage_manifest_sha256` list. The pairing digest preserves case definitions
+and scoring rules while allowing separately reviewed ranked labels per snapshot.
+
+For a declared saved-output judge run, `--comparison-setup` takes
+`plan_sha256`, `source_manifest_sha256`, and `human_labels_sha256`. The
+collector requires the selected registered source bytes and proof that the
+saved evaluator evidence matches the delivered evidence. The judge run records
+the effective settings and observed serving identities. Existing explicit
+legacy paths remain readable for archival review.
+
+The in-process application runner is
+`backend.evaluation.application_delivery.run_reflex_task_benchmark`. It
+uses Reflex submit, admission, final presentation and persistence with isolated
+session memory and a bypassed quick-action cache. Its workflow factory builds
+the normal learner nodes from explicitly approved model settings, local
+prepared storage and a versioned web fixture under the active zero-search
+request guard. `prepared_application_controls` computes the loaded prompt,
+settings, tool and storage identities. A mismatch fails before model dispatch.
+The runner uses actual application turn and graph thread identities for
+follow-ups. Its timings describe the application boundary. The browser receipt
+describes the separate scripted browser boundary.
+
+Generated runs write their checkpoints and canonical files under
+`data/evaluation` or an explicitly approved private scratch directory. An
+approved scratch parent must already exist under `/tmp`, be outside the source
+tree, and restrict access to its owner. The rule applies with detailed
+capture disabled.
+
+An evaluation guard with an explicit `fixed_provider` adds a single-provider
+restriction and disables provider fallback. Fixed-route comparison requires
+the effective request controls and agreeing response identities for each role
+and reserved attempt. The guarded JSON response capture establishes this
+association by response ID. Missing or conflicting evidence withholds the
+affected comparison. Stream bodies are left unread by the capture hook.
+
+The report emits differing controls, unmatched counts, pair locators, and
+the right-minus-left delta or availability reason for each metric. Use
+`metric_pairs` for each denominator. Row identity includes the case or task
+turn, revision, execution mode and repetition. Follow-up text may vary
+under the same response-dependent branch and scoring intent. Scripted and
+injected-fault observations remain visible outside empirical denominators. A
+flattened scripted record may have unresolved population. The
+`fixture_rehearsal` scope identifies synthetic comparisons.
+
+### Review one case privately
+
+1. Select the private registered run and a row locator from
+   `comparison.json`. Keep the exact benchmark definition, approved
+   references, snapshot and rubric version beside the run. For learner
+   tasks, check the consolidated review and the saved branch, referent and
+   preceding delivery ID.
+2. In a local Python session call `review_saved_case(Path(RUN_DIR), LOCATOR)`
+   from `backend.evaluation.saved_run_report`. Inspect the returned execution
+   and associated judgment. Use the presentation identifiers in
+   `task_observations.json` when present. Follow the actual submitted input,
+   effective settings, decisions, tool arguments and available results,
+   admitted evidence and final delivery. Inspect exact application-side
+   prompt and evaluator payloads where an approved capture retained them.
+   Application-visible records leave provider-internal templates unavailable.
+   For a retrospective judge locator, pass the original registered source as
+   `source_run=Path(ORIGINAL_RUN_DIR)`. The reader verifies the original
+   manifest, runtime records and linked observation.
+3. Record an independent assessment in a versioned local sheet before
+   revealing the judgment. Record the delivery and evidence identities,
+   rubric, eligibility and reason. Inspect evaluator settings, input, raw
+   and parsed output where available, rationale, threshold and aggregation
+   denominator. Use `scripts/evaluate.py tasks --read-run RUN_DIR` to verify
+   and recompute native task checks from applicable saved inputs. Give an
+   edited rubric or assessment a fresh identity and destination.
+
+Use Git-excluded evaluation storage for private review. Keep source text,
+agent context and the displayed preview distinct. Lookup and report rebuild
+make zero provider, search, judge or embedder calls. Run
+`tests/test_declared_comparison.py` with a fresh `--basetemp` to retain
+synthetic artifacts. Its judge test follows the right-arm locator to the
+execution and grading rationale and checks that fixture sentinels stay private.
+The in-process runner captures exact application fields only for explicitly
+approved `approved_review_turn_ids`. The private `application-case-review-v1`
+record distinguishes model messages, bound tools, intermediate tool results,
+admitted evidence and delivered presentation. Field availability identifies
+omitted secrets, non-visible blocks and size limits. The report carries only an
+opaque locator. `tests/test_application_delivery.py` exercises this path with
+capture enabled and disabled, as well as an interrupted episode.
+
+The local human-assessment sheet can use this header. Keep the scorer, rubric
+and assessment revisions explicit so they can be joined to the saved execution
+without replacing it.
+
+```csv
+assessment_version,locator,delivery_sha256,admitted_evidence_sha256,scorer_version,rubric_version,criterion,eligibility,verdict,rationale
+```
+
+### Measurement dictionary
+
+| Boundary | Seconds and denominator | Interpretation |
+| --- | --- | --- |
+| Browser | Browser monotonic time per submit | Stage 5 starts on the submit keystroke and observes visible answer content on an animation frame. A usable map requires visible expected nodes and edges after the fixture opens it. The interval includes that interaction. The terminal DOM and unlocked composer identify delivery, with map usability also required for the map case. Failure, disconnect and timeout are distinct. |
+| Reflex application | Handler monotonic time per submit | Save history and summary load, admission, workflow start, first useful output, terminal decision and persistence handling. Agent and tool spans use workflow start. Cached turns have no workflow stages. Repeated worker time sums repeated invocation durations. Spans may overlap. |
+| Compiled workflow | Monotonic elapsed time per graph invocation | Save each observed agent and tool invocation. A started invocation without a terminal event has an unavailable end. This boundary excludes browser delivery and admission. |
+| Model client | Monotonic elapsed time per fixed short or long prompt | Save first visible chunk and inter-chunk gaps. TTFT requires a verified visible-token boundary. TPOT also needs at least two visible tokens. Exclude hidden reasoning and tool-only content. |
+| Inference engine | Native queue, prefill, decode, cache and ITL signals | Use engine-native measurements with known semantics. Client latency includes transport and provider waits. Engine timings and GPU utilization stay unavailable without native signals. |
+| Bounded load and cost | Turns or observed output tokens per second per load window | Keep offered, admitted, completed, rejected, failed and timed-out counts with their coverage. Separate app, judge, search and compute. Record observed charges or a dated estimate with stated rates and assumptions. Keep partial usage and unknown charges visible. |
+
+Match timing boundary, warmup/cache state, offered concurrency and environment
+before computing latency deltas. Use identical fixed input text for model-only
+arms. Record collection order, interleave comparable arms where feasible and
+document hardware or temporal drift. For sparse observations give sample size,
+median and range.
 
 ## Historical controlled live storage configuration
 

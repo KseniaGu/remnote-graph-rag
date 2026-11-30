@@ -17,9 +17,12 @@ def main(argv: list[str] | None = None) -> int:
         "runs", nargs="+", type=Path, help="Run directory or manifest.json."
     )
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--declaration", type=Path, help="Explicit comparison declaration JSON."
+    )
     args = parser.parse_args(argv)
     try:
-        write_report(args.runs, args.output_dir)
+        write_report(args.runs, args.output_dir, declaration_path=args.declaration)
     except (OSError, ValueError, TypeError, AttributeError) as exc:
         print(f"Report failed: {exc}", file=sys.stderr)
         return 2

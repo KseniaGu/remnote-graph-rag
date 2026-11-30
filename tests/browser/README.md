@@ -169,3 +169,8 @@ node tests/browser/stage5.cjs http://127.0.0.1:8301/
 The test opens the exact second-turn map from the Study timeline, verifies its
 nodes and edges are visible, and completes the map-dependent third turn. It
 saves the opened artifact ID and a screenshot when `PRACTICE_EVIDENCE` is set.
+The receipt includes per-turn seconds from the composer keystroke to visible
+answer content or a usable graph, and to final delivery. Animation frames
+provide a browser visibility proxy. The map interval includes the fixture
+opening the map and verifying visible graph content. Timeout, disconnect and
+assertion failure have separate outcomes in the failure receipt.

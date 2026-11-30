@@ -32,7 +32,7 @@ from backend.workflows.presentation import (
 
 CASE_DIR = Path(__file__).parent / "cases" / "tasks"
 SCENARIOS = Path(__file__).parent / "cases" / "runtime" / "scenarios.json"
-Population = Literal["scripted_benchmark", "fault_injection"]
+Population = Literal["scripted_benchmark", "fault_injection", "generated_response"]
 Verdict = Literal["pass", "fail", "unscorable"]
 
 
@@ -200,6 +200,18 @@ class Observation(StrictModel):
     response: Message | None = None
     artifact: GraphArtifact | None = None
     grounding: JsonValue = None
+    earlier_responses: list[Message] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+    earlier_artifacts: list[GraphArtifact] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+    admitted_response_evidence: dict[str, JsonValue] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    private_review: dict[str, JsonValue] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def bind_observation(self) -> Observation:
@@ -209,18 +221,27 @@ class Observation(StrictModel):
             or self.runtime.run_id != submission.thread_id
             or self.runtime.input != submission.input
             or self.runtime.scenario_version != 1
-            or self.runtime.source_mode != "scripted"
+            or (
+                self.population == "generated_response"
+                and self.runtime.source_mode != "controlled_live"
+            )
+            or (
+                self.population == "scripted_benchmark"
+                and self.runtime.source_mode != "scripted"
+            )
         ):
             raise ValueError("runtime observation does not match submitted turn")
-        for delivery in (self.response, self.artifact):
+        responses = [*self.earlier_responses, self.response]
+        artifacts = [*self.earlier_artifacts, self.artifact]
+        for delivery in (*responses, *artifacts):
             if delivery and (delivery.session_id, delivery.turn_id) != (
                 submission.session_id,
                 submission.presentation_turn_id,
             ):
                 raise ValueError("delivery belongs to a different turn or session")
-        if self.response and self.response.role != "assistant":
+        if any(response and response.role != "assistant" for response in responses):
             raise ValueError("response was not finalized by the assistant")
-        if self.delivery_capture == "unavailable" and (self.response or self.artifact):
+        if self.delivery_capture == "unavailable" and any((*responses, *artifacts)):
             raise ValueError("delivery conflicts with unavailable capture")
         return self
 
@@ -250,6 +271,9 @@ class TurnResult(StrictModel):
     population: Population
     verdict: Verdict
     checks: list[LearnerCheck]
+    native_metrics: dict[str, int | float | str | bool | None] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 def graph_relationships(artifact: GraphArtifact) -> list[tuple[str, str, str]]:
@@ -587,7 +611,8 @@ def score_turn(
         "basic_loop_detector",
         "one_tool_per_worker",
     }
-    for check in score_runtime_record(scenario, record).checks:
+    native = score_runtime_record(scenario, record)
+    for check in native.checks:
         status = check.status
         if (
             check.dimension == "graph"
@@ -612,6 +637,11 @@ def score_turn(
     def add(
         dimension, name, status, reason=None, *, basis="scripted_semantics", gating=True
     ):
+        if (
+            observation.population == "generated_response"
+            and basis == "scripted_semantics"
+        ):
+            status, reason = "not_observed", "requires_reviewed_semantic_assessment"
         checks.append(
             LearnerCheck(
                 dimension=dimension,
@@ -819,4 +849,7 @@ def score_turn(
         population=observation.population,
         verdict=verdict,
         checks=checks,
+        native_metrics=native.metrics
+        if observation.runtime.source_mode == "controlled_live"
+        else None,
     )
