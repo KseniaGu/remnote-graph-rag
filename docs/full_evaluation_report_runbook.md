@@ -256,6 +256,20 @@ injected-fault observations remain visible outside empirical denominators. A
 flattened scripted record may have unresolved population. The
 `fixture_rehearsal` scope identifies synthetic comparisons.
 
+### Rehearse with the saved fixture offline
+
+Render the sanitized JSON from a saved synthetic comparison with the locked
+project environment.
+
+```bash
+python scripts/render_evaluation_report.py "$PAIR_REPORT_DIR/comparison.json" \
+  --output "$PAIR_REPORT_DIR/rehearsal.html"
+```
+
+Choose a fresh HTML path in Git-excluded evaluation storage. Open the file
+directly in a browser. Copy the locator from the matching arm of the case table
+to follow the private review steps below.
+
 ### Review one case privately
 
 1. Select the private registered run and a row locator from
