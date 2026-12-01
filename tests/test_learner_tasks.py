@@ -31,7 +31,13 @@ from backend.evaluation.task_benchmark import (
     run_task_benchmark,
     scripted_turn,
 )
-from backend.workflows.presentation import ResponseEvidence
+from backend.workflows.presentation import (
+    GraphEdge,
+    GraphNode,
+    Message,
+    ResponseEvidence,
+    ResponseSource,
+)
 
 
 def test_scripted_suite_and_offline_rebuild(tmp_path):
@@ -333,6 +339,186 @@ def test_map_follow_up_checks_the_delivered_edge():
     assert "Mamba" in followup.input.user_message
     assert "state-space models" in followup.input.user_message
     assert score_turn(suite, second, result).verdict == "fail"
+
+
+@pytest.fixture
+def generated_mamba_map():
+    suite = load_task_suite()
+    task = next(task for task in suite.tasks if task.id == "explain-to-map")
+    first, second, third = task.turns
+    initial = scripted_turn(
+        suite, first, make_submission(suite, task, first, [], None, None)
+    )
+    history = displayed_messages(initial)
+    map_submit = make_submission(
+        suite, task, second, history, initial, initial.submission.session_id
+    )
+    prior = scripted_turn(suite, second, map_submit)
+    prior.population = "generated_response"
+    prior.runtime.source_mode = "controlled_live"
+
+    def follow_up(branch_suite):
+        return make_submission(
+            branch_suite,
+            task,
+            third,
+            [*history, *displayed_messages(prior)],
+            prior,
+            map_submit.session_id,
+        )
+
+    return suite, second, prior, follow_up
+
+
+@pytest.mark.parametrize(
+    "chunk_id,score", [("mamba", 0.8), ("mamba", 0.2), ("fixture-chunk", 0.8)]
+)
+def test_generated_map_follow_up_uses_delivery_independently_of_note_provenance(
+    generated_mamba_map, chunk_id, score
+):
+    v3, _, prior, follow_up = generated_mamba_map
+    v4 = v3.model_copy(update={"branch_policy": "prior-delivery-v4"})
+    assert follow_up(v3).branch == "mamba_state_space_edge"
+    artifact = prior.artifact
+    source_id = f"note:{chunk_id}"
+    artifact.sources = [
+        ResponseSource(
+            kind="note",
+            source_id=source_id,
+            chunk_id=chunk_id,
+            excerpt="Synthetic passage for the displayed relationship.",
+            retrieval_score=score,
+        )
+    ]
+    for edge in artifact.edges:
+        edge.evidence_source_ids = [source_id]
+    assert follow_up(v3).branch == "missing_edge"
+
+    submit = follow_up(v4)
+    assert submit.branch == "mamba_state_space_edge"
+    assert submit.referent == "Mamba is a state-space model"
+    assert submit.source_artifact_id == artifact.artifact_id
+    assert submit.source_turn_id == prior.submission.presentation_turn_id
+
+    sequence_edge = GraphEdge.from_relationship(
+        "Mamba", "IS_A", "Sequence models", synthetic=False
+    )
+    artifact.nodes.append(GraphNode(id="Sequence models", label="Sequence models"))
+    artifact.edges.insert(0, sequence_edge)
+    assert follow_up(v4).branch == "mamba_state_space_edge"
+    artifact.edges = [sequence_edge]
+    artifact.sources = []
+    assert follow_up(v4).branch == "mamba_sequence_model_edge"
+    prior.population = "fault_injection"
+    assert follow_up(v4).branch == "missing_edge"
+    prior.population = "scripted_benchmark"
+    prior.runtime.source_mode = "scripted"
+    assert follow_up(v4).branch == "missing_edge"
+
+
+def test_generated_map_follow_up_uses_first_eligible_displayed_triple(
+    generated_mamba_map,
+):
+    v3, second, prior, follow_up = generated_mamba_map
+    v4 = v3.model_copy(update={"branch_policy": "prior-delivery-v4"})
+    artifact = prior.artifact
+    artifact.nodes.append(GraphNode(id="other", label="Selective recurrence"))
+    anchor = next(node for node in artifact.nodes if node.id == "Mamba")
+    anchor.label = "mAMBa"
+    anchor.source_ids = ["note:mamba"]
+    artifact.edges = [
+        GraphEdge.from_relationship(
+            "State space models", "UNRELATED", "other", synthetic=False
+        ),
+        GraphEdge.from_relationship("Mamba", "DISPLAY_ONLY", "other", synthetic=True),
+        GraphEdge.from_relationship(
+            "other",
+            "illustrated BY",
+            "Mamba",
+            synthetic=False,
+            evidence_source_ids=["note:uncaptured"],
+        ),
+        GraphEdge.from_relationship("Mamba", "ALTERNATE", "other", synthetic=False),
+    ]
+    before = artifact.model_dump()
+    submit = follow_up(v4)
+    assert submit.branch == "supported_alternative_edge"
+    assert submit.input.user_message == (
+        "Can you explain the relationship shown in the map from "
+        "Selective recurrence to mAMBa (illustrated BY)?"
+    )
+    assert submit.referent == "Selective recurrence → illustrated BY → mAMBa"
+    assert submit.source_artifact_id == artifact.artifact_id
+    assert submit.source_turn_id == prior.submission.presentation_turn_id
+    assert artifact.model_dump() == before
+    result = score_turn(v4, second, prior)
+    support = next(
+        check for check in result.checks if check.name == "graph_edge_support"
+    )
+    assert support.status == "not_observed"
+    assert support.reason == "requires_reviewed_semantic_assessment"
+
+
+@pytest.mark.parametrize(
+    "delivery,branch",
+    [
+        ("empty_map", "missing_edge"),
+        ("unrelated", "missing_edge"),
+        ("synthetic", "missing_edge"),
+        ("text", "missing_map"),
+        ("absent", "retry"),
+        ("unavailable", None),
+    ],
+)
+def test_generated_map_follow_up_preserves_delivery_fallbacks(
+    generated_mamba_map, delivery, branch
+):
+    v3, _, prior, follow_up = generated_mamba_map
+    v4 = v3.model_copy(update={"branch_policy": "prior-delivery-v4"})
+    artifact = prior.artifact
+    if delivery == "empty_map":
+        artifact.edges = []
+        artifact.sources = []
+        artifact.title = ""
+        for node in artifact.nodes:
+            node.label = " "
+    elif delivery == "unrelated":
+        for edge in artifact.edges:
+            edge.source = edge.target
+    elif delivery == "synthetic":
+        for edge in artifact.edges:
+            edge.synthetic = True
+    else:
+        prior.artifact = None
+        if delivery == "text":
+            response_id = uuid4()
+            prior.response = Message(
+                session_id=prior.submission.session_id,
+                turn_id=prior.submission.presentation_turn_id,
+                response_id=str(response_id),
+                dom_id=f"message-{response_id.hex}",
+                role="assistant",
+                content="Here is the relationship in text.",
+                agent="analyst",
+                timestamp=artifact.timestamp,
+            )
+        else:
+            prior.response = None
+            if delivery == "unavailable":
+                prior.delivery_capture = "unavailable"
+
+    submit = follow_up(v4)
+    if branch is None:
+        assert submit is None
+    else:
+        assert submit.branch == branch
+        assert submit.source_turn_id == prior.submission.presentation_turn_id
+        assert submit.source_artifact_id == (
+            artifact.artifact_id if branch == "missing_edge" else None
+        )
+        assert submit.source_response_id == (
+            prior.response.response_id if branch == "missing_map" else None
+        )
 
 
 def test_local_map_fallback_requires_verified_absence_of_supported_relationships():

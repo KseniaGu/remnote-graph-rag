@@ -210,6 +210,7 @@ def runtime_arm(
     prompt="a",
     population="generated_response",
     branch="default",
+    branch_policy="5" * 64,
     timing="controlled_workflow",
     judge=None,
     wrong_source=False,
@@ -243,7 +244,7 @@ def runtime_arm(
             "episode_branch": {
                 "task": "fixture-task",
                 "branch": branch,
-                "policy_sha256": "5" * 64,
+                "policy_sha256": branch_policy,
                 "scoring_intent_sha256": "6" * 64,
                 "response_dependent": True,
             },
@@ -269,7 +270,7 @@ def runtime_arm(
     )
     controls.update(
         routing_policy=routing * 64,
-        branch_policy="5" * 64,
+        branch_policy=branch_policy,
         prompts=prompt * 64,
         cache_state="warm",
         timing_boundary=timing,
@@ -448,6 +449,22 @@ def test_unpinned_serving_only_pairs_for_declared_routing_policy(tmp_path):
         tmp_path, "runtime", left, right, "routing_policy", ("1" * 64, "2" * 64)
     )
     assert report["comparison"]["pairs"][0]["deltas"]["tool_calls"] == 0
+
+
+def test_runtime_comparison_withholds_pairs_across_branch_policies(tmp_path):
+    left = runtime_arm(
+        tmp_path / "v3", branch_policy=content_sha256("prior-delivery-v3")
+    )
+    right = runtime_arm(
+        tmp_path / "v4", prompt="b", branch_policy=content_sha256("prior-delivery-v4")
+    )
+    report = declared_report(
+        tmp_path, "runtime", left, right, "prompts", ("a" * 64, "b" * 64)
+    )
+    comparison = report["comparison"]
+    assert comparison["reason"] == "required_control_unverified_or_different"
+    assert comparison["matched_cases"] == 0
+    assert comparison["metric_pairs"] == {}
 
 
 def test_app_prompt_comparison_uses_each_arms_own_saved_judgment(tmp_path):

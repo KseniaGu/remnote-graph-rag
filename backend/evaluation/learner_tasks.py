@@ -93,7 +93,7 @@ class Task(StrictModel):
 
 class TaskSuite(StrictModel):
     version: Literal["learner-tasks-v1"]
-    branch_policy: Literal["prior-delivery-v3"]
+    branch_policy: Literal["prior-delivery-v3", "prior-delivery-v4"]
     references: dict[str, Reference]
     tasks: list[Task]
 
@@ -307,6 +307,20 @@ def supported_relationships(
     ]
 
 
+def _delivered_anchor_relationships(
+    artifact: GraphArtifact, anchors: list[str]
+) -> list[tuple[str, str, str]]:
+    anchor_labels = {label.casefold() for label in anchors}
+    return [
+        (head, predicate, tail)
+        for edge, (head, predicate, tail) in zip(
+            artifact.edges, graph_relationships(artifact), strict=True
+        )
+        if not edge.synthetic
+        and (head.casefold() in anchor_labels or tail.casefold() in anchor_labels)
+    ]
+
+
 def obtained_web_evidence_status(
     suite: TaskSuite,
     turn: Turn,
@@ -398,9 +412,21 @@ def make_submission(
             return None
         response = prior.response.content if prior.response else ""
         artifact = prior.artifact
-        relationships = (
-            supported_relationships(suite, turn.sources, artifact) if artifact else []
+        use_delivered_graph = (
+            suite.branch_policy == "prior-delivery-v4"
+            and prior.population == "generated_response"
+            and task.id == "explain-to-map"
+            and prior.submission.turn_id == "explain-to-map.t2"
+            and turn.id == "explain-to-map.t3"
         )
+        if artifact is None:
+            relationships = []
+        elif use_delivered_graph:
+            relationships = _delivered_anchor_relationships(
+                artifact, task.turns[1].anchors
+            )
+        else:
+            relationships = supported_relationships(suite, turn.sources, artifact)
         absent = not response.strip() and artifact is None
         for branch in turn.branches:
             if branch.edge and branch.edge not in relationships:
@@ -418,6 +444,9 @@ def make_submission(
                         branch.match, prior.submission.referent, re.IGNORECASE
                     )
                 ):
+                    continue
+            elif branch.from_output == "artifact" and use_delivered_graph:
+                if artifact is None:
                     continue
             else:
                 value = (

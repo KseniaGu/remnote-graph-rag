@@ -426,6 +426,8 @@ def run_task_benchmark(
     def save():
         _write_json(checkpoint, run.model_dump(mode="json"))
 
+    if suite.branch_policy == "prior-delivery-v4":
+        _write_json(output / "task_suite.json", suite.model_dump(mode="json"))
     save()
     try:
         for task in suite.tasks:

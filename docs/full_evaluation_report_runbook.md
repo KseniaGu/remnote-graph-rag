@@ -296,6 +296,33 @@ to follow the private review steps below.
    and recompute native task checks from applicable saved inputs. Give an
    edited rubric or assessment a fresh identity and destination.
 
+For an authorized generated Mamba episode, explicitly select the v4 policy
+with the default task data. Pass this suite as `suite=v4` to
+`run_reflex_task_benchmark`.
+
+```python
+from backend.evaluation.learner_tasks import TaskSuite, load_task_suite
+
+v4 = TaskSuite.model_validate(
+    {**load_task_suite().model_dump(), "branch_policy": "prior-delivery-v4"}
+)
+```
+
+For a completed or interrupted v4 run, load the suite saved beside it and
+pass it explicitly to the reader. The reader checks the saved contract digest.
+The default CLI reread continues to use v3.
+
+```python
+from pathlib import Path
+
+from backend.evaluation.learner_tasks import TaskSuite
+from backend.evaluation.task_benchmark import read_task_run
+
+run_dir = Path("RUN_DIR")
+saved_suite = TaskSuite.model_validate_json((run_dir / "task_suite.json").read_bytes())
+summary = read_task_run(run_dir, suite=saved_suite)
+```
+
 Use Git-excluded evaluation storage for private review. Keep source text,
 agent context and the displayed preview distinct. Lookup and report rebuild
 make zero provider, search, judge or embedder calls. Run

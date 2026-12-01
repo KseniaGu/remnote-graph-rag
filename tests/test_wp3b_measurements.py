@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,6 +8,8 @@ import pytest
 
 from app import state as app_state
 from backend.configs.chat_limits import ChatLimitsSettings
+from backend.evaluation.evaluation_reporting import content_sha256
+from backend.evaluation.learner_tasks import TaskSuite, load_task_suite
 from backend.evaluation.measurements import (
     STREAM_PROMPTS,
     LoadTurn,
@@ -16,8 +19,11 @@ from backend.evaluation.measurements import (
     unavailable_engine_measurement,
 )
 from backend.evaluation.request_guard import EvaluationGuard
+from backend.evaluation.saved_run_report import review_saved_case, write_report
 from backend.evaluation.task_benchmark import (
+    OBSERVATIONS,
     GeneratedTaskSetup,
+    TaskRun,
     read_task_run,
     run_task_benchmark,
     scripted_turn,
@@ -28,6 +34,7 @@ from backend.utils.chat_limits import (
     bind_evaluation_budget,
 )
 from backend.utils.chat_observations import capture_submit_observations
+from backend.workflows.presentation import ResponseSource
 from scripts.smoke_chat_observability import SyntheticMemory, synthetic_workflow
 
 
@@ -162,7 +169,20 @@ def test_bounded_concurrent_reflex_submits_save_per_observation_timings(
         assert "SYNTHETIC_" not in str(row)
 
 
-def test_generated_episode_reuses_deliveries_and_requires_guard(tmp_path):
+@pytest.mark.parametrize(
+    "policy,interrupt",
+    [
+        ("prior-delivery-v3", False),
+        ("prior-delivery-v4", False),
+        ("prior-delivery-v4", True),
+    ],
+    ids=["v3", "v4", "v4-interrupted"],
+)
+def test_generated_episode_reuses_deliveries_and_requires_guard(
+    tmp_path, policy, interrupt
+):
+    v3 = load_task_suite()
+    suite = TaskSuite.model_validate({**v3.model_dump(), "branch_policy": policy})
     generated = GeneratedTaskSetup(
         comparison_plan_sha256="1" * 64,
         storage_snapshot="index_manifest.json@sha256:" + "2" * 64,
@@ -186,6 +206,20 @@ def test_generated_episode_reuses_deliveries_and_requires_guard(tmp_path):
         if seen:
             assert submission.source_response_id or submission.source_artifact_id
         seen.append(submission)
+        if interrupt and turn.id == "explain-to-map.t3":
+            raise KeyboardInterrupt
+        if fixture.artifact:
+            fixture.artifact.sources = [
+                ResponseSource(
+                    kind="note",
+                    source_id="note:fixture-chunk",
+                    chunk_id="fixture-chunk",
+                    excerpt="Synthetic sequence-model passage.",
+                    retrieval_score=0.8,
+                )
+            ]
+            for edge in fixture.artifact.edges:
+                edge.evidence_source_ids = ["note:fixture-chunk"]
         runtime = fixture.runtime.model_copy(update={"source_mode": "controlled_live"})
         return type(fixture).model_validate(
             {
@@ -195,13 +229,17 @@ def test_generated_episode_reuses_deliveries_and_requires_guard(tmp_path):
             }
         )
 
-    with pytest.raises(EvaluationBudgetUnavailable):
-        run_task_benchmark(
+    def collect():
+        return run_task_benchmark(
             output,
+            suite=suite,
             execute=simulated_adapter,
             generated_setup=generated,
             private_scratch=tmp_path,
         )
+
+    with pytest.raises(EvaluationBudgetUnavailable):
+        collect()
     assert not output.exists() and not seen
     quota = {
         "observed_at": datetime.now(UTC).isoformat(),
@@ -215,22 +253,80 @@ def test_generated_episode_reuses_deliveries_and_requires_guard(tmp_path):
         EvaluationGuard(tmp_path / "quota.json", quota=quota, max_attempts=2) as guard,
         bind_evaluation_budget(guard),
     ):
-        result = run_task_benchmark(
-            output,
-            execute=simulated_adapter,
-            generated_setup=generated,
-            private_scratch=tmp_path,
-        )
+        if interrupt:
+            with pytest.raises(KeyboardInterrupt):
+                collect()
+        else:
+            result = collect()
     assert guard.attempts == 0
-    assert read_task_run(output) == result
+
+    if policy == "prior-delivery-v3":
+        assert seen[-1].branch == "missing_edge"
+        assert read_task_run(output, suite=v3) == result
+        return
+
+    with pytest.raises(ValueError, match="different learner contract"):
+        read_task_run(output, suite=v3)
+    saved_suite = TaskSuite.model_validate_json(
+        (output / "task_suite.json").read_bytes()
+    )
+    assert saved_suite == suite
+    replayed = read_task_run(output, suite=saved_suite)
+    if interrupt:
+        assert not replayed["registered"]
+        assert replayed["collection_status"] == "interrupted"
+        third = next(
+            row
+            for row in replayed["turn_results"]
+            if row["turn_id"] == "explain-to-map.t3"
+        )
+        assert third["verdict"] == "interrupted"
+        assert seen[-1].branch == "mamba_state_space_edge"
+        return
+
+    assert replayed == result
+    run = TaskRun.model_validate_json((output / OBSERVATIONS).read_bytes())
+    first, second, third = run.observations
+    submit = third.submission
+    assert submit == seen[-1]
+    assert submit.branch == "mamba_state_space_edge"
+    assert submit.input.user_message == (
+        "What does the map mean by placing Mamba in the state-space model family?"
+    )
+    assert submit.referent == "Mamba is a state-space model"
+    assert submit.source_artifact_id == second.artifact.artifact_id
+    assert submit.source_turn_id == second.submission.presentation_turn_id
+    assert second.submission.source_response_id == first.response.response_id
+
+    manifest = json.loads((output / "manifest.json").read_bytes())
+    policy_digest = content_sha256("prior-delivery-v4")
+    assert manifest["task_contract_sha256"] == run.contract_sha256
+    assert manifest["comparison_controls"]["branch_policy"] == policy_digest
+    assert "task_suite.json" in manifest["artifacts"]
+    report_dir = tmp_path / "projection"
+    write_report([output], report_dir)
+    projection = json.loads((report_dir / "comparison.json").read_bytes())
+    row = next(row for row in projection["runs"][0]["rows"] if row["source_line"] == 3)
+    inspected = review_saved_case(output, row["locator"])
+    assert inspected["task_observation"]["submission"] == submit.model_dump(mode="json")
+    assert (
+        inspected["execution"]["provenance"]["episode_branch"]["branch"]
+        == submit.branch
+    )
+    assert row["episode"]["response_dependent"]
+    assert row["episode"]["policy"] == policy_digest
+
     assert result["turns"]["planned"] == 20
     observed = [row for row in result["turn_results"] if "checks" in row]
     assert len(observed) == 3
-    assert any(
-        check["reason"] == "requires_reviewed_semantic_assessment"
-        for row in observed
-        for check in row["checks"]
-    )
+    map_checks = {check["name"]: check for check in observed[1]["checks"]}
+    assert map_checks["graph_anchors"]["status"] == "pass"
+    assert map_checks["worker_sequence"]["basis"] == "native_execution"
+    assert map_checks["worker_sequence"]["status"] == "pass"
+    edge_support = map_checks["graph_edge_support"]
+    assert edge_support["status"] == "not_observed"
+    assert edge_support["reason"] == "requires_reviewed_semantic_assessment"
+    assert edge_support["gating"]
 
 
 def test_debug_examples_default_no_dispatch_and_local_mock(monkeypatch):
