@@ -371,6 +371,74 @@ def generated_mamba_map():
 
 
 @pytest.mark.parametrize(
+    "label", ["State Space Model", "State space models", "State-Space Model"]
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_generated_v5_prefers_delivered_architecture_to_navigation(
+    generated_mamba_map, label, reverse
+):
+    suite, second, prior, follow_up = generated_mamba_map
+    suite = suite.model_copy(update={"branch_policy": "prior-delivery-v5"})
+    artifact = prior.artifact
+    artifact.sources = []
+    artifact.nodes = [
+        GraphNode(id="m", label="Mamba"),
+        GraphNode(id="s", label=label),
+        GraphNode(id="q", label="Sequence models"),
+        GraphNode(id="a", label="Selective SSM"),
+        GraphNode(id="n", label="Notes"),
+    ]
+    artifact.edges = [
+        GraphEdge.from_relationship("m", "MENTIONS", "n", synthetic=False),
+        GraphEdge.from_relationship("m", "PROPOSES", "a", synthetic=False),
+        GraphEdge.from_relationship("m", "IS_A", "q", synthetic=False),
+        GraphEdge.from_relationship("m", "IS_A", "s", synthetic=False),
+    ]
+    if reverse:
+        artifact.edges.reverse()
+    result = follow_up(suite)
+    assert result.branch == "mamba_state_space_edge"
+    assert result.referent == f"Mamba → IS_A → {label}"
+    assert result.input.user_message == (
+        "What does the map mean by placing Mamba in the state-space model family?"
+    )
+    assert result.source_artifact_id == artifact.artifact_id
+    assert result.source_turn_id == prior.submission.presentation_turn_id
+    support = next(
+        c
+        for c in score_turn(suite, second, prior).checks
+        if c.name == "graph_edge_support"
+    )
+    assert support.status == "not_observed"
+
+
+def test_generated_v5_uses_reviewed_alternative_then_neutral_recovery(
+    generated_mamba_map,
+):
+    suite, _, prior, follow_up = generated_mamba_map
+    suite = suite.model_copy(update={"branch_policy": "prior-delivery-v5"})
+    artifact = prior.artifact
+    artifact.sources = []
+    artifact.nodes.append(GraphNode(id="ssm", label="Selective SSM"))
+    artifact.edges = [
+        GraphEdge.from_relationship("Mamba", "MENTIONS", "ssm", synthetic=False),
+        GraphEdge.from_relationship("ssm", "PROPOSES", "Mamba", synthetic=False),
+        GraphEdge.from_relationship("Mamba", "PROPOSES", "ssm", synthetic=False),
+        GraphEdge.from_relationship(
+            "Mamba", "IS_A", "State space models", synthetic=True
+        ),
+    ]
+    result = follow_up(suite)
+    assert result.branch == "supported_alternative_edge"
+    assert result.referent == "Mamba → PROPOSES → Selective SSM"
+    artifact.edges.pop(2)
+    result = follow_up(suite)
+    assert result.branch == "missing_edge"
+    assert result.input.user_message == "How does Mamba relate to state-space models?"
+    assert result.source_artifact_id == artifact.artifact_id
+
+
+@pytest.mark.parametrize(
     "chunk_id,score", [("mamba", 0.8), ("mamba", 0.2), ("fixture-chunk", 0.8)]
 )
 def test_generated_map_follow_up_uses_delivery_independently_of_note_provenance(
@@ -414,6 +482,28 @@ def test_generated_map_follow_up_uses_delivery_independently_of_note_provenance(
     prior.population = "scripted_benchmark"
     prior.runtime.source_mode = "scripted"
     assert follow_up(v4).branch == "missing_edge"
+
+
+def test_generated_v5_resolves_ties_by_delivered_endpoint_identity(generated_mamba_map):
+    suite, _, prior, follow_up = generated_mamba_map
+    suite = suite.model_copy(update={"branch_policy": "prior-delivery-v5"})
+    artifact = prior.artifact
+    artifact.sources = []
+    artifact.nodes.extend(
+        [
+            GraphNode(id="family-a", label="Sequence models"),
+            GraphNode(id="family-b", label="Sequence model"),
+        ]
+    )
+    artifact.edges = [
+        GraphEdge.from_relationship("Mamba", "IS_A", "family-b", synthetic=False),
+        GraphEdge.from_relationship("Mamba", "IS_A", "family-a", synthetic=False),
+    ]
+    for _ in range(2):
+        submission = follow_up(suite)
+        assert submission.branch == "mamba_sequence_model_edge"
+        assert submission.referent == "Mamba → IS_A → Sequence models"
+        artifact.edges.reverse()
 
 
 def test_generated_map_follow_up_uses_first_eligible_displayed_triple(
@@ -470,11 +560,12 @@ def test_generated_map_follow_up_uses_first_eligible_displayed_triple(
         ("unavailable", None),
     ],
 )
+@pytest.mark.parametrize("policy", ["prior-delivery-v4", "prior-delivery-v5"])
 def test_generated_map_follow_up_preserves_delivery_fallbacks(
-    generated_mamba_map, delivery, branch
+    generated_mamba_map, delivery, branch, policy
 ):
     v3, _, prior, follow_up = generated_mamba_map
-    v4 = v3.model_copy(update={"branch_policy": "prior-delivery-v4"})
+    suite = v3.model_copy(update={"branch_policy": policy})
     artifact = prior.artifact
     if delivery == "empty_map":
         artifact.edges = []
@@ -507,7 +598,7 @@ def test_generated_map_follow_up_preserves_delivery_fallbacks(
             if delivery == "unavailable":
                 prior.delivery_capture = "unavailable"
 
-    submit = follow_up(v4)
+    submit = follow_up(suite)
     if branch is None:
         assert submit is None
     else:

@@ -3,13 +3,16 @@
 import json
 import os
 import re
+from hashlib import sha256
 
 from langchain_core.messages import BaseMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from backend.evaluation.runtime_evaluation import SECRET_KEY_PARTS
 
-_MAX_BYTES = 128_000
+PRIVATE_REVIEW_MAX_BYTES = 128_000
+_MAX_DIAGNOSTIC_BYTES = 48_000
+_MAX_DIAGNOSTIC_EVENTS = 192
 _SECRET = re.compile(r"(?i)\b(?:sk-[a-z0-9_-]{8,}|bearer\s+[a-z0-9._+-]{8,})")
 _SENSITIVE_KEYS = {"reasoning", "thinking", "reasoning_content", "chain_of_thought"}
 _SETTINGS = {
@@ -160,7 +163,10 @@ class ApplicationReview:
             "provider_template": {"availability": "unavailable"},
             "events": [],
         }
-        self.bytes_left = _MAX_BYTES
+        self.bytes_left = PRIVATE_REVIEW_MAX_BYTES
+        self.diagnostic_bytes_left = _MAX_DIAGNOSTIC_BYTES
+        self.diagnostics = []
+        self.diagnostic_event_limit = False
         self.secrets = [
             value
             for key, value in os.environ.items()
@@ -170,7 +176,7 @@ class ApplicationReview:
             )
         ]
 
-    def field(self, value):
+    def field(self, value, *, diagnostic=False):
         if value is None:
             return {"availability": "unavailable"}
         try:
@@ -181,12 +187,44 @@ class ApplicationReview:
             ):
                 return {"availability": "omitted_sensitive"}
             size = len(encoded.encode())
-            if size > self.bytes_left:
+            remaining = self.diagnostic_bytes_left if diagnostic else self.bytes_left
+            if size > remaining:
                 return {"availability": "omitted_size_limit"}
-            self.bytes_left -= size
+            if diagnostic:
+                self.diagnostic_bytes_left -= size
+            else:
+                self.bytes_left -= size
             return {"availability": "captured", "value": projected}
         except (TypeError, ValueError, RecursionError, AttributeError):
             return {"availability": "unavailable"}
+
+    def observe_retrieval(self, identity, payload):
+        if len(self.diagnostics) >= _MAX_DIAGNOSTIC_EVENTS:
+            self.diagnostic_event_limit = True
+            return
+        self.diagnostics.append(
+            {
+                **identity,
+                "result": (
+                    {"availability": "capture_failed"}
+                    if payload is None
+                    else self.field(payload, diagnostic=True)
+                ),
+            }
+        )
+
+    def finish_retrieval(self, *, enabled, snapshot):
+        if not enabled:
+            self.data["retrieval_diagnostics"] = {"availability": "disabled"}
+            return
+        self.data["retrieval_diagnostics"] = self.field(
+            {
+                "storage_snapshot": snapshot,
+                "event_limit_reached": self.diagnostic_event_limit,
+                "events": self.diagnostics,
+                "toolwide_records_have_no_query_ordinal": True,
+            }
+        )
 
     def configure(self, workflow):
         try:
@@ -200,6 +238,17 @@ class ApplicationReview:
             role: self.field(_bindings(getattr(workflow, role, None)) or None)
             for role in _RUNNABLE_ROLES
         }
+
+    def retain_response_binding(self, response_id, message_id, invocation, content):
+        bindings = self.data.setdefault("response_bindings", {})
+        if len(bindings) < 16:
+            bindings[response_id] = self.field(
+                {
+                    "message_id": message_id,
+                    "stage_invocation": invocation,
+                    "answer_sha256": sha256(content.encode()).hexdigest(),
+                }
+            )
 
     def observe(self, event):
         kind, data = event.get("event"), event.get("data")
@@ -231,6 +280,13 @@ class ApplicationReview:
                 "kind": kind,
                 "invocation": event.get("run_id"),
                 "name": event.get("name"),
+                "stage": event.get("metadata", {}).get("langgraph_node"),
+                "parent_invocations": event.get("parent_ids", []),
+                **(
+                    {"message_id": getattr(payload, "id", None)}
+                    if kind == "on_chat_model_end"
+                    else {}
+                ),
                 "application_payload": self.field(payload),
             }
         )

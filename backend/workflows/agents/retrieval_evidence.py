@@ -15,6 +15,7 @@ from backend.configs.constants import (
 )
 from backend.utils.helpers import get_logger
 from backend.workflows.agents.retrieval_access import RetrievalStoreAccess
+from backend.workflows.agents.retrieval_diagnostics import observe_retrieval
 from backend.workflows.presentation import (
     MAX_GRAPH_SOURCES,
     GraphNode,
@@ -279,16 +280,41 @@ def format_search_results(
     seen_sources_global: set[str] = set()
     seen_paths_global: set[str] = set()
 
-    for result in results:
+    for ordinal, result in enumerate(results, 1):
         query_lines: list[str] = []
         line_start = block_start + len(f"QUERY: {result.query}\n")
 
         for evidence in result.items:
+
+            def observed(outcome, *, evidence=evidence, ordinal=ordinal, **fields):
+                observe_retrieval(
+                    "legacy_format_candidate",
+                    lambda: {
+                        "render_rank": evidence.rank,
+                        "expanded_score": evidence.score,
+                        "kind": evidence.kind,
+                        "node_id": evidence.metadata.node_id,
+                        "chunk_id": evidence.metadata.chunk_id,
+                        "parent_chunk_id": evidence.metadata.raw.get("parent_chunk_id"),
+                        "outcome": outcome,
+                        **fields,
+                    },
+                    ordinal=ordinal,
+                )
+
             if isinstance(evidence, RelationEvidence):
                 line = _clean(
                     f"[RELATION] {evidence.raw_relation} (Score: {_score_for_display(evidence.score):.2f})"
                 )
                 query_lines.append(line)
+                observed(
+                    "rendered",
+                    start=line_start,
+                    end=line_start + len(line),
+                    predicate=evidence.predicate,
+                    relation_id=evidence.relation_id,
+                    source_chunk_ids=evidence.evidence_chunk_ids,
+                )
                 if spans is not None:
                     spans.append(
                         EvidenceSpan(
@@ -325,6 +351,12 @@ def format_search_results(
                     prefix = f"[SOURCE]{score_tag} "
                     line = prefix + _clean(clipped)
                     query_lines.append(line)
+                    observed(
+                        "rendered",
+                        start=line_start,
+                        end=line_start + len(line),
+                        source_clipped=clipped != evidence.text.strip(),
+                    )
                     if spans is not None:
                         metadata = evidence.metadata
                         # Relation wrappers may have a node ID of their own.
@@ -345,6 +377,8 @@ def format_search_results(
                             )
                         )
                     line_start += len(line) + 1
+                else:
+                    observed("source_deduplicated")
 
             for path in _evidence_paths(evidence):
                 if path and path not in seen_paths_global:
@@ -466,10 +500,28 @@ def _evidence_from_relation_text(
     metadata: NormalizedMetadata,
 ) -> list[SourceEvidence | RelationEvidence]:
     if "PARENT" in text:
+        observe_retrieval(
+            "legacy_relation_filter",
+            lambda: {
+                "node_id": metadata.node_id,
+                "rank": rank,
+                "outcome": "parent_relation_removed",
+            },
+        )
         return []
 
     score_value = _score_for_display(score)
     if "CHILD" in text and score_value < RELATION_DROP_SCORE:
+        observe_retrieval(
+            "legacy_relation_filter",
+            lambda: {
+                "node_id": metadata.node_id,
+                "rank": rank,
+                "outcome": "child_relation_below_threshold",
+                "score": score_value,
+                "minimum_score": RELATION_DROP_SCORE,
+            },
+        )
         return []
 
     parsed = _parse_relation_line(text)

@@ -88,6 +88,13 @@ reviewed inadequate evidence. Use `python scripts/evaluate.py tasks --read-run R
 to verify and rebuild a saved learner-task report.
 [Learner task review](backend/evaluation/cases/tasks/tasks_review.md)
 
+Generated application runs save their selected task suite. The default generated
+suite uses the delivered Mamba map to select the architectural follow-up.
+Dedicated evaluations capture private retrieval diagnostics by default for
+approved review turns. Declared saved judgments can use verified Analyst inputs
+within an approved context budget.
+[Generated runs and private review](docs/full_evaluation_report_runbook.md#review-one-case-privately)
+
 For saved retrieval, runtime, and judge comparisons, use
 `python scripts/build_evaluation_report.py RUN_A [RUN_B] --output-dir REPORT_DIR`
 after collection writes the manifests. That command accepts run directories or

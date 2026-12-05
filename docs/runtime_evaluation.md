@@ -354,6 +354,42 @@ Both normalize to the existing graph observation fields. Historical traces can
 still supply Plotly figures and legacy tuples. Prepared retrieval measurements
 and optional Plotly exports continue to use the independent retrieval path.
 
+### Private application evidence
+
+Generated Reflex runs use `prior-delivery-v5` by default. It selects only the
+generated `explain-to-map.t3` follow-up from reviewed outgoing architectural
+edges on the delivered map. The scripted suite keeps v3. Saved v4 and v5 suites
+replay under their original contracts, including interrupted runs.
+
+Dedicated evaluations with approved review turns capture bounded retrieval
+diagnostics by default. Explicit `capture_retrieval_diagnostics=False` disables
+them while preserving approved exact application evidence. New manifests record
+the effective mode and selected turns. Diagnostics link to the existing tool invocation and query ordinal. The
+legacy Analyst records actual vector hits, graph resolution and returned
+triplets, and the observed cutoff, filter, formatting and context-cap decisions.
+The optimized Visualizer records available vector and graph results, passage
+resolution and the selected graph's edge-to-source associations. Flat triplets
+leave multi-hop lineage unavailable. These records may add timing overhead.
+Paired headline timing requires the same capture condition on both arms.
+
+New generated text runs can register an exact Analyst-context reference when
+approved capture binds the selected question, contributing model invocation,
+finalized answer and admitted sources to the actual tool and model inputs.
+`claim_faithfulness` can receive the whole verified context within the
+declared judge's `application_context_max_bytes` grant. Collection verifies
+the captured text independently of that grant, including multilingual inputs.
+Preflight distinguishes an exceeded grant from an omission under the
+private review size limit.
+`analyst_usefulness` uses the same input verification for eligibility and
+retains its existing request-and-answer payload. The ordinary judge command
+resolves registered learner cases and dimensions from the saved suite.
+Application-backed judge output uses excluded evaluation storage or explicitly
+approved owner-only scratch. The saved-case locator
+resolves the original private input and judgment. Missing, ambiguous or
+mismatched capture leaves the affected criteria unavailable. The canonical
+snippet limits above continue to apply. Historical runs retain their recorded
+eligibility. [Private case review and authorization](full_evaluation_report_runbook.md#review-one-case-privately)
+
 ## Token usage availability
 
 New evaluation captures use `event_unique_v1`: each distinct captured model-event

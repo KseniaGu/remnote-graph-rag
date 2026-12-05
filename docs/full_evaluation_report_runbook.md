@@ -222,6 +222,24 @@ saved evaluator evidence matches the delivered evidence. The judge run records
 the effective settings and observed serving identities. Existing explicit
 legacy paths remain readable for archival review.
 
+Select a registered learner turn with `judge --source-run RUN_ID --case-id TURN_ID`
+or its original `--records` file. The registered learner suite supplies the
+allowed dimensions. Legacy runtime records continue to use `--scenarios`.
+Application judge output requires a fresh directory under Git-excluded
+`data/evaluation` or under the owner-only temporary directory identified by
+`--private-scratch`. This applies to explicit and default destinations.
+
+For a new registered Analyst input reference, include an approved
+`application_context_max_bytes` integer in the declared setup. Choose the
+UTF-8 budget for the approved judge and anticipated input within the
+128,000-byte private review limit. `claim_faithfulness` sends the complete
+verified context, submitted question and delivered answer. A stable context ID
+and the admitted source IDs identify the supplied evidence. `analyst_usefulness`
+keeps its existing inputs after eligibility verification. Preflight reports
+actual and approved bytes when the verified context exceeds its grant, or the
+private capture limit when a required field could not be retained. The separate
+judge call grant, output token limits and request budget still apply.
+
 The in-process application runner is
 `backend.evaluation.application_delivery.run_reflex_task_benchmark`. It
 uses Reflex submit, admission, final presentation and persistence with isolated
@@ -296,32 +314,30 @@ to follow the private review steps below.
    and recompute native task checks from applicable saved inputs. Give an
    edited rubric or assessment a fresh identity and destination.
 
-For an authorized generated Mamba episode, explicitly select the v4 policy
-with the default task data. Pass this suite as `suite=v4` to
-`run_reflex_task_benchmark`.
+The default generated suite uses `prior-delivery-v5` for
+`explain-to-map.t3`. A private v5 suite can supply reviewed
+`mamba_concept_ids` by architecture role and a `mamba_concept_snapshot`
+matching the approved storage snapshot. Keep those IDs in the private saved
+suite. The CLI reader uses the suite saved in the selected directory, including
+on an interrupted run. An explicit suite must match the saved contract.
+Scripted runs continue to use v3. The original pilot replays with its saved v4
+suite and retains its original judge eligibility.
 
-```python
-from backend.evaluation.learner_tasks import TaskSuite, load_task_suite
-
-v4 = TaskSuite.model_validate(
-    {**load_task_suite().model_dump(), "branch_policy": "prior-delivery-v4"}
-)
-```
-
-For a completed or interrupted v4 run, load the suite saved beside it and
-pass it explicitly to the reader. The reader checks the saved contract digest.
-The default CLI reread continues to use v3.
-
-```python
-from pathlib import Path
-
-from backend.evaluation.learner_tasks import TaskSuite
-from backend.evaluation.task_benchmark import read_task_run
-
-run_dir = Path("RUN_DIR")
-saved_suite = TaskSuite.model_validate_json((run_dir / "task_suite.json").read_bytes())
-summary = read_task_run(run_dir, suite=saved_suite)
-```
+Set `GeneratedTaskSetup.approved_review_turn_ids` to the approved turn IDs.
+Detailed retrieval capture defaults on for those turns in dedicated evaluation.
+Set `capture_retrieval_diagnostics=False` to disable it while retaining the
+approved exact model and delivery evidence. The manifest records the effective
+mode and enabled turn IDs. In the private lookup, read
+`task_observation["private_review"]["retrieval_diagnostics"]`. Use the recorded
+tool invocation ID to find the tool event in `private_review["events"]` and
+the query ordinal to distinguish queries. Match the context-cap digest to the
+exact tool content and then inspect the saved Analyst input, answer and native
+checks. The snapshot identity binds raw-hit text locators for any later
+approved local inspection. Flat graph expansion leaves per-seed traversal
+unavailable. The optimized Visualizer leaves text-formatter stages unavailable.
+The existing private payload gives exact input, output and delivery fields
+priority over diagnostics. Disable detailed retrieval capture for headline
+timing unless both arms deliberately use the same mode for the same turns.
 
 Use Git-excluded evaluation storage for private review. Keep source text,
 agent context and the displayed preview distinct. Lookup and report rebuild

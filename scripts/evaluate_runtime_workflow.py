@@ -18,6 +18,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.configs.search import KnowledgeGraphSearchSettings  # noqa: E402
+from backend.evaluation.application_judge_evidence import (  # noqa: E402
+    APPLICATION_TEXT_DIMENSIONS,
+    verify_analyst_input,
+)
 from backend.evaluation.evaluation_reporting import (  # noqa: E402
     DEFAULT_EVALUATION_ROOT,
     LIVE_RUNTIME_CHECKPOINT,
@@ -29,12 +33,19 @@ from backend.evaluation.evaluation_reporting import (  # noqa: E402
     register_completed_run,
     register_failed_run,
     registered_task_execution,
+    require_private_evaluation_output,
 )
+from backend.evaluation.learner_tasks import (  # noqa: E402
+    Observation,
+    runtime_scenarios,
+)
+from backend.evaluation.private_review import PRIVATE_REVIEW_MAX_BYTES  # noqa: E402
 from backend.evaluation.request_guard import EvaluationGuard  # noqa: E402
 from backend.evaluation.runtime_evaluation import (  # noqa: E402
     SEMANTIC_JUDGE_OUTPUT_TOKEN_LIMITS,
     SEMANTIC_JUDGE_RUBRICS,
     RuntimeRecord,
+    RuntimeScenario,
     evaluate_with_openevals_judge,
     load_runtime_records,
     load_runtime_scenarios,
@@ -47,7 +58,9 @@ from backend.evaluation.runtime_live import run_controlled_live_scenario  # noqa
 from backend.evaluation.saved_run_report import (  # noqa: E402
     _digest,
     _provider_identity,
+    review_saved_execution,
 )
+from backend.evaluation.task_benchmark import registered_task_suite  # noqa: E402
 from backend.utils.chat_limits import (  # noqa: E402
     EvaluationBudgetUnavailable,
     bind_evaluation_budget,
@@ -123,6 +136,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--comparison-setup",
         type=Path,
         help="Private declared judge setup with a plan, source manifest and human-label digest.",
+    )
+    judge.add_argument(
+        "--private-scratch",
+        type=Path,
+        help="Approved owner-only /tmp directory containing application judge output.",
     )
     source = judge.add_mutually_exclusive_group(required=True)
     source.add_argument("--source-run", help="Exact evaluation run ID, or latest.")
@@ -492,6 +510,7 @@ def _resolve_source_records(
         candidate = manifest_path.parent / "runtime_records.jsonl"
         if (
             not _registered_runtime_source(manifest, candidate.parent)
+            or manifest.get("comparison_fixture") is True
             or manifest.get("evaluation_fingerprint") != current_fingerprint
             or not candidate.is_file()
         ):
@@ -504,7 +523,9 @@ def _resolve_source_records(
     return max(candidates, key=lambda item: item[0])[1]
 
 
-def _declared_judge_source(path, records_path, source_digest, records):
+def _declared_judge_source(
+    path, records_path, source_digest, records, *, verified_applications=()
+):
     setup = json.loads(path.read_bytes())
     keys = ("plan_sha256", "source_manifest_sha256", "human_labels_sha256")
     if not all(_digest(setup.get(key)) for key in keys):
@@ -519,7 +540,14 @@ def _declared_judge_source(path, records_path, source_digest, records):
         or manifest.get("artifact_sha256", {}).get(records_path.name) != source_digest
         or any(
             record.provenance.get("evidence_population") != "generated_response"
-            or record.provenance.get("bounded_evidence_matches_delivery") is not True
+            or (
+                record.run_id not in verified_applications
+                and (
+                    "application_judge_evidence" in record.provenance
+                    or record.provenance.get("bounded_evidence_matches_delivery")
+                    is not True
+                )
+            )
             or not all(
                 _digest(record.provenance.get(key))
                 for key in ("delivery_sha256", "admitted_evidence_sha256")
@@ -545,6 +573,88 @@ def _declared_judge_source(path, records_path, source_digest, records):
     }
 
 
+def _saved_application_inputs(records_path, manifest, manifest_sha, setup_path, jobs):
+    verified_inputs = {}
+    approved_context_bytes = None
+    for _, record, dimension in jobs:
+        if (
+            dimension not in APPLICATION_TEXT_DIMENSIONS
+            or "application_judge_evidence" not in record.provenance
+            or record.run_id in verified_inputs
+        ):
+            continue
+        reference = record.provenance["application_judge_evidence"]
+        if (
+            manifest is None
+            or manifest.get("evidence_population") != "generated_response"
+            or record.provenance.get("evidence_population") != "generated_response"
+            or record.scenario_id not in manifest.get("application_review_turns", [])
+        ):
+            raise ValueError(
+                "verified Analyst evidence is unavailable for the selected turn"
+            )
+        if (
+            not isinstance(reference, dict)
+            or reference.get("availability") != "verified"
+        ):
+            code = reference.get("reason") if isinstance(reference, dict) else None
+            reason = (
+                {
+                    "private_capture_size_limit": "private capture size limit",
+                    "response_binding_capture_failed": "response binding capture failed",
+                }.get(code)
+                if isinstance(code, str)
+                else None
+            )
+            raise ValueError(
+                "verified Analyst evidence is unavailable for the selected turn"
+                + (f" ({reason})" if reason else "")
+            )
+        if setup_path is None:
+            raise ValueError("private model input requires a declared judge setup")
+        if approved_context_bytes is None:
+            setup = json.loads(setup_path.read_bytes())
+            budget = setup.get("application_context_max_bytes")
+            if (
+                setup.get("source_manifest_sha256") != manifest_sha
+                or type(budget) is not int
+                or not 0 < budget <= PRIVATE_REVIEW_MAX_BYTES
+            ):
+                raise ValueError(
+                    "private model input requires an approved source and context budget"
+                )
+            approved_context_bytes = budget
+
+        reviewed = review_saved_execution(
+            records_path.parent, record=record, manifest_sha256=manifest_sha
+        )
+        observation = Observation.model_validate(reviewed["task_observation"])
+        verified = verify_analyst_input(observation)
+        if (
+            verified is None
+            or RuntimeRecord.model_validate(reviewed["execution"]) != record
+            or observation.submission.input != record.input
+            or observation.runtime.final_response != record.final_response
+            or content_sha256([observation.response.model_dump(mode="json"), None])
+            != record.provenance.get("delivery_sha256")
+            or content_sha256([observation.admitted_response_evidence, None])
+            != record.provenance.get("admitted_evidence_sha256")
+            or verified.reference != reference
+        ):
+            raise ValueError(
+                "private model input does not match the registered delivery"
+            )
+        if (
+            actual_bytes := verified.reference["context_bytes"]
+        ) > approved_context_bytes:
+            raise ValueError(
+                f"exact private model input exceeds the approved context budget "
+                f"({actual_bytes} bytes, {approved_context_bytes} bytes approved)"
+            )
+        verified_inputs[record.run_id] = verified
+    return verified_inputs, approved_context_bytes
+
+
 def run_judge(args: argparse.Namespace) -> int:
     if not args.confirm_provider_calls:
         raise ValueError("judge evaluation requires --confirm-provider-calls")
@@ -554,12 +664,6 @@ def run_judge(args: argparse.Namespace) -> int:
     output_dir = args.output_dir or _default_output_dir("judge", args.evaluation_root)
     _require_unused_output(output_dir)
 
-    scenario_contract = hashlib.sha256(args.scenarios.read_bytes()).hexdigest()
-    scenarios = load_runtime_scenarios(args.scenarios)
-    scenario_by_id = {scenario.id: scenario for scenario in scenarios}
-    unknown = sorted(set(args.case_id) - set(scenario_by_id))
-    if unknown:
-        raise ValueError(f"unknown case IDs: {', '.join(unknown)}")
     records_path = _resolve_source_records(
         args.source_run,
         args.records,
@@ -582,25 +686,60 @@ def run_judge(args: argparse.Namespace) -> int:
             )
         selected_records.append(matches[0])
 
-    source_manifest_sha256 = None
-    if any(
-        record.provenance.get("task_observation_sha256") for record in selected_records
-    ):
+    source_manifest = source_manifest_sha256 = None
+    candidate_manifest = _run_manifest(records_path.parent / "manifest.json")
+    is_task_source = (
+        candidate_manifest.get("run_kind") == "live"
+        and "task_observations.json"
+        in (candidate_manifest.get("artifact_sha256") or {})
+    ) or any(
+        "task_observation_sha256" in record.provenance
+        or "application_judge_evidence" in record.provenance
+        for record in selected_records
+    )
+    if is_task_source:
         if records_path.name != "runtime_records.jsonl":
             raise ValueError(
                 "application judgments require the original canonical runtime records"
             )
-        _, source_manifest_sha256 = registered_task_execution(
+        source_manifest, source_manifest_sha256 = registered_task_execution(
             records_path.parent, records_source_sha256
         )
-
-    comparison = (
-        _declared_judge_source(
-            args.comparison_setup, records_path, records_source_sha256, selected_records
+        output_dir = require_private_evaluation_output(
+            output_dir, getattr(args, "private_scratch", None)
         )
-        if getattr(args, "comparison_setup", None)
-        else {}
-    )
+        if output_dir.exists():
+            raise ValueError("private judge output requires a fresh directory")
+        suite = registered_task_suite(records_path.parent, source_manifest)
+        expectations = runtime_scenarios(suite)
+        unknown = sorted(set(args.case_id) - expectations.keys())
+        if unknown:
+            raise ValueError(
+                f"unknown registered learner case IDs: {', '.join(unknown)}"
+            )
+        if any(record.scenario_version != 1 for record in selected_records):
+            raise ValueError("registered learner case has an unknown scenario version")
+        scenario_by_id = {
+            record.scenario_id: RuntimeScenario(
+                id=record.scenario_id,
+                version=record.scenario_version,
+                input=record.input,
+                review_status="reviewed",
+                description="Selected versioned learner task",
+                expectations=expectations[record.scenario_id],
+            )
+            for record in selected_records
+        }
+        scenario_contract = source_manifest["task_contract_sha256"]
+    else:
+        scenario_contract = hashlib.sha256(args.scenarios.read_bytes()).hexdigest()
+        scenario_by_id = {
+            scenario.id: scenario for scenario in load_runtime_scenarios(args.scenarios)
+        }
+        unknown = sorted(set(args.case_id) - scenario_by_id.keys())
+        if unknown:
+            raise ValueError(f"unknown case IDs: {', '.join(unknown)}")
+
     dimensions = list(dict.fromkeys(args.dimension))
     jobs = [
         (scenario_by_id[record.scenario_id], record, dimension)
@@ -623,6 +762,21 @@ def run_judge(args: argparse.Namespace) -> int:
             "--allow-expanded-judge-suite only after quota review and approval"
         )
 
+    setup_path = getattr(args, "comparison_setup", None)
+    verified_inputs, approved_context_bytes = _saved_application_inputs(
+        records_path, source_manifest, source_manifest_sha256, setup_path, jobs
+    )
+    comparison = (
+        _declared_judge_source(
+            setup_path,
+            records_path,
+            records_source_sha256,
+            selected_records,
+            verified_applications=verified_inputs,
+        )
+        if setup_path
+        else {}
+    )
     if not args.judge_provider or not args.judge_model:
         raise ValueError("judge requires separate --judge-provider and --judge-model")
     from backend.configs.enums import ModelRoleType
@@ -651,11 +805,20 @@ def run_judge(args: argparse.Namespace) -> int:
         _evaluation_session(args) as budget,
         bind_evaluation_budget(budget),
     ):
-        _require_unused_output(output_dir)
+        if is_task_source:
+            output_dir.mkdir(parents=True, mode=0o700)
+        else:
+            _require_unused_output(output_dir)
         args._active_output_dir = output_dir
         args._budget = budget
         judge_results = []
         for scenario, record, dimension in jobs:
+            verified = verified_inputs.get(record.run_id)
+            evidence = (
+                verified.judge_item()
+                if verified and dimension == "claim_faithfulness"
+                else None
+            )
             judge_settings = settings.model_copy(
                 update={"temperature": 0.0, "max_tokens": output_limits[dimension]}
             )
@@ -669,15 +832,27 @@ def run_judge(args: argparse.Namespace) -> int:
                 judge_model=model_name,
                 configured_output_token_limit=output_limits[dimension],
                 structured_output_method=args.structured_output_method,
+                **(
+                    {"verified_application_evidence": evidence}
+                    if evidence is not None
+                    else {}
+                ),
             )
             result.source_observation_sha256 = content_sha256(
                 record.model_dump(mode="json", exclude_none=True)
             )
-            if record.provenance.get("bounded_evidence_matches_delivery") is True:
+            if (
+                verified is not None
+                or record.provenance.get("bounded_evidence_matches_delivery") is True
+            ):
                 result.delivery_sha256 = record.provenance.get("delivery_sha256")
                 result.admitted_evidence_sha256 = record.provenance.get(
                     "admitted_evidence_sha256"
                 )
+            if evidence is not None:
+                result.judge_evidence_sha256 = verified.reference[
+                    "judge_evidence_sha256"
+                ]
             judge_results.append(result)
             output_dir.mkdir(parents=True, exist_ok=True)
             fd = os.open(
@@ -762,6 +937,11 @@ def run_judge(args: argparse.Namespace) -> int:
                 "judge_model": model_name,
                 "judge_temperature": 0,
                 "judge_output_token_limits": output_limits,
+                **(
+                    {"application_context_max_bytes": approved_context_bytes}
+                    if approved_context_bytes is not None
+                    else {}
+                ),
                 "judge_structured_output_method": args.structured_output_method,
                 "judge_rubric_versions": dict.fromkeys(
                     dimensions, "runtime-semantic-v2"
@@ -771,6 +951,12 @@ def run_judge(args: argparse.Namespace) -> int:
             metadata={
                 **metadata,
                 **comparison,
+                **(
+                    {"comparison_fixture": True}
+                    if source_manifest
+                    and source_manifest.get("comparison_fixture") is True
+                    else {}
+                ),
                 "scenario_contract_sha256": scenario_contract,
             },
         )

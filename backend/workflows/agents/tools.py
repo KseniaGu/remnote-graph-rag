@@ -2,6 +2,7 @@ import asyncio
 import json
 import random
 import re
+from hashlib import sha256
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
@@ -34,6 +35,11 @@ from backend.utils.chat_limits import (
 from backend.utils.chat_observations import ProviderAttempt
 from backend.utils.helpers import get_logger
 from backend.workflows.agents.retrieval_access import RetrievalStoreAccess
+from backend.workflows.agents.retrieval_diagnostics import (
+    observe_retrieval,
+    ranked_nodes,
+    retrieval_query,
+)
 from backend.workflows.agents.retrieval_evidence import (
     EvidenceSpan,
     QueryEvidenceResult,
@@ -244,7 +250,51 @@ def search_knowledge_base(
             if context == text
             else len(context.removesuffix(CONTEXT_TRUNCATION_MARKER))
         )
-        return context, admitted_evidence(text, spans, limit).model_dump(mode="json")
+        evidence = admitted_evidence(text, spans, limit).model_dump(mode="json")
+        observe_retrieval(
+            "context_cap",
+            lambda: {
+                "before_chars": len(text),
+                "retained_prefix_chars": limit,
+                "final_chars": len(context),
+                "final_context_sha256": sha256(context.encode()).hexdigest(),
+                "source_ids": [source["source_id"] for source in evidence["sources"]],
+                "spans": [
+                    {
+                        "start": span.start,
+                        "end": span.end,
+                        "retained_chars": max(0, min(span.end, limit) - span.start),
+                        "kind": "source" if span.source else "relation",
+                        "source_ids": [
+                            source.source_id
+                            for source in (
+                                (span.source,) if span.source else span.related_sources
+                            )
+                        ],
+                    }
+                    for span in spans
+                ],
+            },
+        )
+        return context, evidence
+
+    def topic_mismatch(text, required_topics):
+        mismatch = (
+            text != RETRIEVAL_NO_RESULTS
+            and not retrieval_covers_required_topics(text, required_topics)
+        )
+        observe_retrieval(
+            "topic_check",
+            lambda: {
+                "required_topics": required_topics,
+                "outcome": "no_results"
+                if text == RETRIEVAL_NO_RESULTS
+                else "mismatch"
+                if mismatch
+                else "passed",
+            },
+        )
+        return mismatch
 
     @tool(
         "search_knowledge_base",
@@ -288,6 +338,13 @@ def search_knowledge_base(
         required_topics = required_topics or []
         spans: list[EvidenceSpan] = []
         if analyst_pipeline is not None:
+            observe_retrieval(
+                "route",
+                lambda: {
+                    "route": "optimized_analyst",
+                    "candidate_and_rendering_decisions": "unavailable",
+                },
+            )
             try:
                 result = analyst_pipeline.search(queries, spans=spans)
             except UserFacingChatError:
@@ -298,22 +355,23 @@ def search_knowledge_base(
                     error_type=type(exc).__name__,
                 )
                 raise KnowledgeBaseUnavailable() from exc
-            if result != RETRIEVAL_NO_RESULTS and not retrieval_covers_required_topics(
-                result, required_topics
-            ):
+            if topic_mismatch(result, required_topics):
                 return RETRIEVAL_TOPIC_MISMATCH, None
             return result_with_evidence(result, spans)
 
         if retriever is None:
+            observe_retrieval("route", lambda: {"availability": "unavailable"})
             return RETRIEVAL_NO_RESULTS, None
 
+        observe_retrieval("route", lambda: {"route": "legacy_analyst"})
         query_results: list[QueryEvidenceResult] = []
         saw_raw_nodes = False
         saw_threshold_qualified_node = False
 
-        for query in queries:
+        for ordinal, query in enumerate(queries, 1):
             try:
-                nodes = retriever.retrieve(query)
+                with retrieval_query(ordinal, query):
+                    nodes = retriever.retrieve(query)
             except UserFacingChatError:
                 raise
             except Exception as exc:
@@ -322,14 +380,29 @@ def search_knowledge_base(
                     error_type=type(exc).__name__,
                 )
                 raise KnowledgeBaseUnavailable() from exc
+            observe_retrieval(
+                "legacy_before_cutoff",
+                lambda nodes=nodes: ranked_nodes(nodes),
+                ordinal=ordinal,
+            )
+            cutoff = "top_10"
             if reranker is not None:
                 try:
                     nodes = reranker.postprocess_nodes(nodes, query_str=query)
+                    cutoff = "rerank"
                 except Exception:
                     logger.error("Rerank failed, using top 10 raw results.")
                     nodes = nodes[:10]
             else:
                 nodes = nodes[:10]
+            observe_retrieval(
+                "legacy_after_cutoff",
+                lambda cutoff=cutoff, nodes=nodes: {
+                    "policy": cutoff,
+                    "retained": ranked_nodes(nodes),
+                },
+                ordinal=ordinal,
+            )
 
             saw_raw_nodes = saw_raw_nodes or bool(nodes)
             saw_threshold_qualified_node = saw_threshold_qualified_node or any(
@@ -342,13 +415,32 @@ def search_knowledge_base(
                 for n in nodes
                 if getattr(n, "score", None) is None or n.score >= MIN_RELEVANCE_SCORE
             ]
+            observe_retrieval(
+                "legacy_score_filter",
+                lambda nodes=nodes: {
+                    "minimum_score": MIN_RELEVANCE_SCORE,
+                    "missing_scores_retained": True,
+                    "retained": ranked_nodes(nodes),
+                },
+                ordinal=ordinal,
+            )
 
             evidence_items = []
             for rank, node_with_score in enumerate(nodes, start=1):
-                evidence_items.extend(
-                    evidence_from_retrieved_node(
+                with retrieval_query(ordinal, None):
+                    parsed = evidence_from_retrieved_node(
                         node_with_score, query=query, rank=rank
                     )
+                evidence_items.extend(parsed)
+                observe_retrieval(
+                    "legacy_parse_candidate",
+                    lambda node_with_score=node_with_score, rank=rank, parsed=parsed: {
+                        "candidate": ranked_nodes([node_with_score])[0]
+                        | {"rank": rank},
+                        "item_count": len(parsed),
+                        "item_kinds": [item.kind for item in parsed],
+                    },
+                    ordinal=ordinal,
                 )
 
             query_results.append(QueryEvidenceResult(query=query, items=evidence_items))
@@ -359,11 +451,9 @@ def search_knowledge_base(
             and saw_raw_nodes
             and not saw_threshold_qualified_node
         ):
+            observe_retrieval("topic_check", lambda: {"outcome": "below_threshold"})
             return RETRIEVAL_BELOW_THRESHOLD, None
-        if (
-            formatted_result != RETRIEVAL_NO_RESULTS
-            and not retrieval_covers_required_topics(formatted_result, required_topics)
-        ):
+        if topic_mismatch(formatted_result, required_topics):
             return RETRIEVAL_TOPIC_MISMATCH, None
         return result_with_evidence(formatted_result, spans)
 
@@ -520,6 +610,13 @@ def get_subgraphs_to_visualize(
             Returns: (['node1', 'node2', ...], [('ML', 'USES', 'Neural Networks'), ...])
         """
         if visualizer_pipeline is not None:
+            observe_retrieval(
+                "route",
+                lambda: {
+                    "route": "optimized_visualizer",
+                    "text_context_and_formatter": "unavailable",
+                },
+            )
             try:
                 if structured:
                     return visualizer_pipeline.structured_graph(queries).model_dump(

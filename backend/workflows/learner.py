@@ -53,6 +53,7 @@ from backend.utils.session_memory import compress_text
 from backend.workflows.agents.analyst_retrieval import AnalystRetrievalPipeline
 from backend.workflows.agents.factory import AgentsFactory
 from backend.workflows.agents.retrieval_access import RetrievalStoreAccess
+from backend.workflows.agents.retrieval_diagnostics import retrieval_tool
 from backend.workflows.agents.schemas import ResearchResult, RoutingDecision, State
 from backend.workflows.agents.tools import (
     KnowledgeSearchInput,
@@ -646,7 +647,13 @@ class LearnerWorkflow:
                     "id": tool_call.get("id") or tool_name,
                     "args": tool_input,
                 }
-            result = await selected_tool.ainvoke(tool_input)
+            with retrieval_tool(tool_name) as review_config:
+                if review_config is None:
+                    result = await selected_tool.ainvoke(tool_input)
+                else:
+                    result = await selected_tool.ainvoke(
+                        tool_input, config=review_config
+                    )
         except UserFacingChatError:
             raise
         except Exception as exc:

@@ -175,14 +175,22 @@ def test_bounded_concurrent_reflex_submits_save_per_observation_timings(
         ("prior-delivery-v3", False),
         ("prior-delivery-v4", False),
         ("prior-delivery-v4", True),
+        ("prior-delivery-v5", False),
+        ("prior-delivery-v5", True),
     ],
-    ids=["v3", "v4", "v4-interrupted"],
+    ids=["v3", "v4", "v4-interrupted", "v5", "v5-interrupted"],
 )
 def test_generated_episode_reuses_deliveries_and_requires_guard(
     tmp_path, policy, interrupt
 ):
     v3 = load_task_suite()
-    suite = TaskSuite.model_validate({**v3.model_dump(), "branch_policy": policy})
+    suite_fields = {**v3.model_dump(), "branch_policy": policy}
+    if policy == "prior-delivery-v5":
+        suite_fields["mamba_concept_ids"] = {"state_space": "fixture-stable-family"}
+        suite_fields["mamba_concept_snapshot"] = (
+            "index_manifest.json@sha256:" + "2" * 64
+        )
+    suite = TaskSuite.model_validate(suite_fields)
     generated = GeneratedTaskSetup(
         comparison_plan_sha256="1" * 64,
         storage_snapshot="index_manifest.json@sha256:" + "2" * 64,
@@ -209,6 +217,15 @@ def test_generated_episode_reuses_deliveries_and_requires_guard(
         if interrupt and turn.id == "explain-to-map.t3":
             raise KeyboardInterrupt
         if fixture.artifact:
+            if policy == "prior-delivery-v5":
+                for node in fixture.artifact.nodes:
+                    if node.label == "State space models":
+                        previous_id = node.id
+                        node.id = "fixture-stable-family"
+                        node.label = "Linear dynamical models"
+                        for edge in fixture.artifact.edges:
+                            if edge.target == previous_id:
+                                edge.target = node.id
             fixture.artifact.sources = [
                 ResponseSource(
                     kind="note",
@@ -253,6 +270,20 @@ def test_generated_episode_reuses_deliveries_and_requires_guard(
         EvaluationGuard(tmp_path / "quota.json", quota=quota, max_attempts=2) as guard,
         bind_evaluation_budget(guard),
     ):
+        if policy == "prior-delivery-v5":
+            with pytest.raises(
+                ValueError, match="require their private generated snapshot"
+            ):
+                run_task_benchmark(
+                    output,
+                    suite=suite,
+                    execute=simulated_adapter,
+                    private_scratch=tmp_path,
+                    generated_setup=generated.model_copy(
+                        update={"storage_snapshot": "other"}
+                    ),
+                )
+            assert not output.exists()
         if interrupt:
             with pytest.raises(KeyboardInterrupt):
                 collect()
@@ -272,6 +303,7 @@ def test_generated_episode_reuses_deliveries_and_requires_guard(
     )
     assert saved_suite == suite
     replayed = read_task_run(output, suite=saved_suite)
+    assert read_task_run(output) == replayed
     if interrupt:
         assert not replayed["registered"]
         assert replayed["collection_status"] == "interrupted"
@@ -282,6 +314,14 @@ def test_generated_episode_reuses_deliveries_and_requires_guard(
         )
         assert third["verdict"] == "interrupted"
         assert seen[-1].branch == "mamba_state_space_edge"
+        checkpoint = TaskRun.model_validate_json(
+            (output / "partial_task_run.json").read_bytes()
+        )
+        assert checkpoint.in_flight == seen[-1]
+        assert (
+            checkpoint.in_flight.source_artifact_id
+            == checkpoint.observations[-1].artifact.artifact_id
+        )
         return
 
     assert replayed == result
@@ -293,13 +333,17 @@ def test_generated_episode_reuses_deliveries_and_requires_guard(
     assert submit.input.user_message == (
         "What does the map mean by placing Mamba in the state-space model family?"
     )
-    assert submit.referent == "Mamba is a state-space model"
+    assert submit.referent == (
+        "Mamba → IS_A → Linear dynamical models"
+        if policy == "prior-delivery-v5"
+        else "Mamba is a state-space model"
+    )
     assert submit.source_artifact_id == second.artifact.artifact_id
     assert submit.source_turn_id == second.submission.presentation_turn_id
     assert second.submission.source_response_id == first.response.response_id
 
     manifest = json.loads((output / "manifest.json").read_bytes())
-    policy_digest = content_sha256("prior-delivery-v4")
+    policy_digest = content_sha256(policy)
     assert manifest["task_contract_sha256"] == run.contract_sha256
     assert manifest["comparison_controls"]["branch_policy"] == policy_digest
     assert "task_suite.json" in manifest["artifacts"]
@@ -315,6 +359,15 @@ def test_generated_episode_reuses_deliveries_and_requires_guard(
     )
     assert row["episode"]["response_dependent"]
     assert row["episode"]["policy"] == policy_digest
+    if policy == "prior-delivery-v5":
+        saved = output / "task_suite.json"
+        original_suite = saved.read_bytes()
+        saved.write_bytes(original_suite + b"\n")
+        with pytest.raises(ValueError, match="saved task suite digest"):
+            read_task_run(output)
+        with pytest.raises(ValueError, match="does not match its registered artifacts"):
+            review_saved_case(output, row["locator"])
+        saved.write_bytes(original_suite)
 
     assert result["turns"]["planned"] == 20
     observed = [row for row in result["turn_results"] if "checks" in row]

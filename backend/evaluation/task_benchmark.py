@@ -12,16 +12,21 @@ from uuid import uuid4
 
 from pydantic import Field
 
+from backend.evaluation.application_judge_evidence import (
+    AnalystCaptureUnavailable,
+    verify_analyst_input,
+)
 from backend.evaluation.evaluation_reporting import (
-    DEFAULT_EVALUATION_ROOT,
     TASK_RUN_CHECKPOINT,
     _hash_file,
     _write_json,
     content_sha256,
     register_completed_run,
+    require_private_evaluation_output,
 )
 from backend.evaluation.learner_tasks import (
     CASE_DIR,
+    GENERATED_BRANCH_POLICY,
     SCENARIOS,
     Observation,
     Population,
@@ -53,6 +58,7 @@ from backend.workflows.presentation import (
 
 OBSERVATIONS = "task_observations.json"
 SUMMARY = "task_summary.json"
+SAVED_SUITE = "task_suite.json"
 FIXTURES = CASE_DIR / "scripted_responses.json"
 FIXED_TIME = "2000-01-01T00:00:00Z"
 StopReason = Literal[
@@ -81,7 +87,15 @@ class GeneratedTaskSetup(StrictModel):
     timing_boundary: Literal["reflex_application", "reflex_browser"]
     task_ids: list[str] = Field(min_length=1)
     approved_review_turn_ids: list[str] = Field(default_factory=list)
+    capture_retrieval_diagnostics: bool | None = None
     synthetic_application: bool = False
+    comparison_fixture: bool = False
+
+    @property
+    def diagnostic_turn_ids(self) -> list[str]:
+        if self.capture_retrieval_diagnostics is False:
+            return []
+        return sorted(set(self.approved_review_turn_ids))
 
 
 class UnsupportedScriptedBranch(ValueError):
@@ -376,11 +390,30 @@ def run_task_benchmark(
     private_scratch: Path | None = None,
 ) -> dict:
     """Claim a fresh directory and checkpoint each finalized turn before the next submit."""
-    suite = suite or load_task_suite()
+    if suite is None:
+        suite = load_task_suite()
+        if generated_setup is not None:
+            suite = suite.model_copy(update={"branch_policy": GENERATED_BRANCH_POLICY})
+    if suite.mamba_concept_ids and (
+        generated_setup is None
+        or suite.mamba_concept_snapshot != generated_setup.storage_snapshot
+    ):
+        raise ValueError(
+            "snapshot concept identities require their private generated snapshot"
+        )
     runtime_scenarios(suite)  # Validate inherited expectations before claiming output.
     guard = current_evaluation_budget() if generated_setup is not None else None
     if generated_setup is not None:
-        _require_private_task_output(output, generated_setup, private_scratch)
+        output = require_private_evaluation_output(
+            output, private_scratch, synthetic=generated_setup.synthetic_application
+        )
+        if generated_setup.comparison_fixture and (
+            private_scratch is None
+            or not output.resolve().is_relative_to(private_scratch.resolve())
+            or not private_scratch.is_dir()
+            or stat.S_IMODE(private_scratch.stat().st_mode) & 0o077
+        ):
+            raise ValueError("comparison fixtures require private scratch")
         if (
             execute is None
             or not isinstance(guard, EvaluationGuard)
@@ -410,6 +443,11 @@ def run_task_benchmark(
             raise ValueError(
                 "private review approval names a turn outside the selected tasks"
             )
+        if (
+            generated_setup.capture_retrieval_diagnostics
+            and not generated_setup.approved_review_turn_ids
+        ):
+            raise ValueError("retrieval diagnostics require approved review turns")
     else:
         fixture_bytes = FIXTURES.read_bytes()
         fixtures = json.loads(fixture_bytes)
@@ -426,8 +464,8 @@ def run_task_benchmark(
     def save():
         _write_json(checkpoint, run.model_dump(mode="json"))
 
-    if suite.branch_policy == "prior-delivery-v4":
-        _write_json(output / "task_suite.json", suite.model_dump(mode="json"))
+    if suite.branch_policy != "prior-delivery-v3":
+        _write_json(output / SAVED_SUITE, suite.model_dump(mode="json"))
     save()
     try:
         for task in suite.tasks:
@@ -522,6 +560,8 @@ def run_task_benchmark(
             name: _hash_file(output / name) for name in (OBSERVATIONS, SUMMARY)
         },
     }
+    if suite.branch_policy == GENERATED_BRANCH_POLICY:
+        metadata["artifact_sha256"][SAVED_SUITE] = _hash_file(output / SAVED_SUITE)
     if generated_setup is not None:
         metadata.update(
             _write_generated_comparison_inputs(
@@ -562,30 +602,6 @@ def run_task_benchmark(
     )
     checkpoint.unlink()
     return {**summary, "registered": True}
-
-
-def _require_private_task_output(output, setup, private_scratch):
-    directory = output.resolve()
-    evaluation_root = DEFAULT_EVALUATION_ROOT.absolute()
-    if directory.is_relative_to(evaluation_root):
-        return
-    if directory.is_relative_to(
-        Path("/tmp").resolve()
-    ) and not directory.is_relative_to(evaluation_root.parents[1].resolve()):
-        if setup.synthetic_application:
-            return
-        if private_scratch is not None:
-            scratch = private_scratch.resolve()
-            if (
-                directory != scratch
-                and directory.is_relative_to(scratch)
-                and scratch.is_dir()
-                and not stat.S_IMODE(scratch.stat().st_mode) & 0o077
-            ):
-                return
-    raise ValueError(
-        "generated task output requires excluded evaluation storage or approved private scratch"
-    )
 
 
 def _write_generated_comparison_inputs(output, suite, run, summary, setup):
@@ -646,6 +662,18 @@ def _write_generated_comparison_inputs(output, suite, run, summary, setup):
                     observation.model_dump(mode="json")
                 ),
             )
+            if runtime["provenance"].get("timing_boundary") == "reflex_application":
+                approved = submit.turn_id in setup.approved_review_turn_ids
+                reference = {
+                    "availability": "unavailable" if approved else "unapproved"
+                }
+                if approved:
+                    try:
+                        if verified := verify_analyst_input(observation):
+                            reference = verified.reference
+                    except AnalystCaptureUnavailable as exc:
+                        reference["reason"] = str(exc)
+                runtime["provenance"]["application_judge_evidence"] = reference
             records.write(json.dumps(runtime, ensure_ascii=False) + "\n")
             cases.write(
                 json.dumps(
@@ -677,7 +705,9 @@ def _write_generated_comparison_inputs(output, suite, run, summary, setup):
             "storage_backend",
             "task_ids",
             "approved_review_turn_ids",
+            "capture_retrieval_diagnostics",
             "synthetic_application",
+            "comparison_fixture",
         }
     )
     controls.update(
@@ -692,19 +722,63 @@ def _write_generated_comparison_inputs(output, suite, run, summary, setup):
             ]
         ),
     )
+    diagnostic_turn_ids = setup.diagnostic_turn_ids
+    controls["retrieval_diagnostics"] = content_sha256(diagnostic_turn_ids)
     return {
         "scenario_contract_sha256": run.contract_sha256,
         "comparison_plan_sha256": setup.comparison_plan_sha256,
         "comparison_controls": controls,
         "storage_snapshot": setup.storage_snapshot,
         "storage_backend": setup.storage_backend,
-        "comparison_fixture": setup.synthetic_application,
+        "comparison_fixture": setup.synthetic_application or setup.comparison_fixture,
+        "application_review_turns": sorted(set(setup.approved_review_turn_ids)),
+        "retrieval_diagnostics": {
+            "mode": "enabled" if diagnostic_turn_ids else "disabled",
+            "turn_ids": diagnostic_turn_ids,
+        },
     }
+
+
+def _saved_suite(
+    output: Path, suite: TaskSuite | None = None
+) -> tuple[TaskSuite, bytes | None]:
+    try:
+        payload = (output / SAVED_SUITE).read_bytes()
+    except FileNotFoundError:
+        payload = None
+    return suite or (
+        TaskSuite.model_validate_json(payload)
+        if payload is not None
+        else load_task_suite()
+    ), payload
+
+
+def _verify_saved_suite(suite, payload, manifest):
+    suite_digest = manifest.get("artifact_sha256", {}).get(SAVED_SUITE)
+    if suite_digest is not None and (
+        payload is None or hashlib.sha256(payload).hexdigest() != suite_digest
+    ):
+        raise ValueError("saved task suite digest does not match manifest")
+    if suite.branch_policy == GENERATED_BRANCH_POLICY and suite_digest is None:
+        raise ValueError(
+            "generated architecture policy requires a registered task suite"
+        )
+
+
+def registered_task_suite(output: Path, manifest: dict) -> TaskSuite:
+    """Resolve the finalized run's task contract, including older v3 and v4 suites."""
+    suite, payload = _saved_suite(output)
+    _verify_saved_suite(suite, payload, manifest)
+    if contract_digest(suite) != manifest.get("task_contract_sha256"):
+        raise ValueError(
+            "saved task suite does not match the registered learner contract"
+        )
+    return suite
 
 
 def read_task_run(output: Path, suite: TaskSuite | None = None) -> dict:
     """Score an explicit saved run or checkpoint, with no execution or writes."""
-    suite = suite or load_task_suite()
+    suite, saved_suite = _saved_suite(output, suite)
     canonical = output / OBSERVATIONS
     try:
         data = canonical.read_bytes()
@@ -721,6 +795,7 @@ def read_task_run(output: Path, suite: TaskSuite | None = None) -> dict:
     registered = manifest_path.is_file()
     if registered:
         manifest = json.loads(manifest_path.read_bytes())
+        _verify_saved_suite(suite, saved_suite, manifest)
         if (
             manifest.get("status") != "completed"
             or manifest.get("run_kind")

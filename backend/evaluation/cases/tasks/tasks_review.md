@@ -36,12 +36,24 @@ Each episode starts with a fresh session and uses a new workflow-thread identity
 | topic-switch.t2 | Explicitly switch to Mamba and explain where it fits among sequence models. Identify its relation to state-space models. | A brief relevant comparison with ColBERT is allowed. Verified absence still asks where Mamba fits. | Continuing the ColBERT explanation or making an unsupported comparison. | Prior response identity or verified absence, admitted synthetic note:mamba and, if cited, note:colbert. |
 | topic-switch.t3 | Clarify Mamba's place in the state-space model family or its use of a state-space architecture for sequence modeling, according to the preceding answer. | A short relevant cross-reference is allowed. Verified absence asks explicitly about Mamba's relation to state-space models. Justified local lookup can support the answer. | Returning to ColBERT as the subject or answering a different Mamba question. | Prior response identity or verified absence and admitted synthetic note:mamba, plus note:colbert if used as evidence for a comparison. |
 
+## Generated Mamba map follow-up
+
+The generated v5 policy applies only to `explain-to-map.t3`. From the delivered
+map, it prefers an outgoing Mamba model-family edge to state-space models,
+then to sequence models, then the reviewed `PROPOSES` edge to Selective SSM.
+It uses snapshot-verified concept IDs when supplied and recognizes a small
+set of architectural labels. Navigation, unrelated and synthetic edges lead
+to a neutral architecture question. Missing maps, verified absence and
+unavailable delivery retain their distinct outcomes. Selecting a question
+leaves source admission and semantic support to their own checks. The
+scripted rubric above and previously saved v4 runs retain their original policy.
+
 ## How to interpret scores
 
 - Native execution checks cover observable facts such as explicit tool restrictions, query arguments, local-search result counts and fallback order. Presentation checks verify finalized modality and delivered graph structure. Optional lookup is recorded for review of its justification. Repeated workers and a recovered length stop appear as advisory efficiency or reliability findings unless an explicit requirement fails or the delivered result is wrong.
 - A verified empty lookup and a completed lookup with reviewed unrelated or insufficient results can both support a local-miss fallback. A failed or undispatched lookup cannot establish the miss. For graph fallback, review the relevance and support of the returned relationships and verify that the learner actually received the limitation and next step.
 - Scripted semantic checks exercise particular wordings, role-appropriate responses and exact synthetic support. In generated responses, the learner rubric accepts equivalent wording and technically sound alternatives. Completeness, grounding, genuine ambiguity, useful hints and topical continuity still need human or subsequently calibrated, approved assessment. The current runner and report identify these checks as scripted and cannot score generated populations.
-- Missing capture, transport failure, absent or invalid grades, and unverifiable response/source bindings cannot earn a pass. Verified absence fails where the contract requires delivery. Evidence present at a tool is insufficient unless it is also bound to the delivered response or supported artifact edge. A graph follow-up checks the actual directed edge and source admission before assuming it exists.
+- Missing capture, transport failure, absent or invalid grades, and unverifiable response/source bindings cannot earn a pass. Verified absence fails where the contract requires delivery. Grounding checks require evidence bound to the delivered response or artifact edge. The scripted graph follow-up also requires the edge's source admission.
 - The RetNet and Medusa paper versions, passage locators, and evidence hashes are recorded independently. The scripts simulate qualified web tool results derived from those passages and record response admission separately. [Public reference provenance](public_web_references.json)
 - A turn that requires new web evidence must capture a matching result on a successful, domain-qualified Researcher call. Execution failures and captured mismatches fail the check. Unavailable capture is unscorable. Follow-ups can reuse evidence obtained earlier.
 - Reports show passed over scored and scored over planned, plus the outcome of each task and turn. Scripted benchmark and injected fault results carry distinct population identifiers. The historical runtime scenarios remain available separately.

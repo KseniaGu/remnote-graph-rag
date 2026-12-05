@@ -55,6 +55,32 @@ def fixture_setup():
     )
 
 
+def test_retrieval_diagnostics_require_approved_review_turns(tmp_path):
+    setup = fixture_setup().model_copy(
+        update={"capture_retrieval_diagnostics": True, "approved_review_turn_ids": []}
+    )
+    quota = {
+        "observed_at": datetime.now(UTC).isoformat(),
+        "provider": "openrouter",
+        "model": "fixture/model",
+        "remaining_requests": 2,
+        "demo_reserve": 1,
+        "daily_batch_limit": 1,
+    }
+    output = tmp_path / "rejected"
+    with (
+        EvaluationGuard(tmp_path / "quota.json", quota=quota, max_attempts=1) as guard,
+        bind_evaluation_budget(guard),
+        pytest.raises(ValueError, match="diagnostics require approved review turns"),
+    ):
+        run_task_benchmark(
+            output,
+            generated_setup=setup,
+            execute=lambda *_: pytest.fail("unexpected execution"),
+        )
+    assert not output.exists()
+
+
 def test_loaded_configuration_digest_tracks_only_effective_comparison_fields(tmp_path):
     @tool
     def local_tool(topic: str) -> str:

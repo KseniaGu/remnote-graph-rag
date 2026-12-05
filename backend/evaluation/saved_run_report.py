@@ -137,6 +137,7 @@ ARTIFACTS = (
     "actual_evidence.jsonl",
     "task_observations.json",
     "task_summary.json",
+    "task_suite.json",
 )
 
 
@@ -321,6 +322,15 @@ def _judge_rows(judgment_bytes, manifest, records, record_bytes):
                 _digest(record.get("provenance", {}).get(key))
                 and row.get(key) == record["provenance"][key]
                 for key in ("delivery_sha256", "admitted_evidence_sha256")
+            )
+            and (
+                name != "claim_faithfulness"
+                or "application_judge_evidence" not in record.get("provenance", {})
+                or row.get("judge_evidence_sha256")
+                == record["provenance"]["application_judge_evidence"].get(
+                    "judge_evidence_sha256"
+                )
+                is not None
             ),
         }
     return grouped, unproven
@@ -527,13 +537,20 @@ def _load_run(folder):
         "executor_configuration", {}
     )
     budget = config.get("evaluation_guard") or config.get("evaluation_budget") or {}
+    registered_digests = manifest.get("artifact_sha256") or {}
     artifact_bytes = {
         name: (folder / name).read_bytes()
         for name in ARTIFACTS[1:]
-        if not name.startswith("partial_") and (folder / name).is_file()
+        if not name.startswith("partial_")
+        and (folder / name).is_file()
+        and (name != "task_suite.json" or name in registered_digests)
     }
     raw_controls = manifest.get("comparison_controls", {})
     controls = {key: _digest(raw_controls.get(key)) for key in CONTROL_DIGESTS}
+    if "retrieval_diagnostics" in raw_controls:
+        controls["retrieval_diagnostics"] = _digest(
+            raw_controls["retrieval_diagnostics"]
+        )
     controls.update(
         cache_state=_choice(
             raw_controls.get("cache_state"), ("cold", "warm", "cached", "replayed")
@@ -603,7 +620,6 @@ def _load_run(folder):
         ),
     }
     diagnostics = []
-    registered_digests = manifest.get("artifact_sha256") or {}
     if any(
         name in ARTIFACTS
         and (
@@ -857,6 +873,7 @@ RUNTIME_CONTROLS = (
 )
 JUDGE_CONTROLS = ("judge_model", "judge_settings", "human_labels")
 TIMING_CONTROLS = ("cache_state", "offered_concurrency", "timing_boundary")
+_DIAGNOSTICS_DISABLED = content_sha256([])
 LABEL_METRICS = (
     "context_precision_at_10",
     "context_recall",
@@ -872,6 +889,8 @@ LABEL_METRICS = (
 def _comparison_value(provenance, field):
     if field == "embedder_identity":
         return (provenance["embedder_identity"] or {}).get("sha256")
+    if field == "retrieval_diagnostics":
+        return provenance["comparison_controls"].get(field, _DIAGNOSTICS_DISABLED)
     return provenance["comparison_controls"].get(field)
 
 
@@ -1020,6 +1039,8 @@ def _declared_metric_reason(name, a, b, arms, kind, field):
         )
         or a["timing_boundary"] != controls[0]["timing_boundary"]
         or b["timing_boundary"] != controls[1]["timing_boundary"]
+        or _comparison_value(arms[0], "retrieval_diagnostics")
+        != _comparison_value(arms[1], "retrieval_diagnostics")
     ):
         return "timing_controls_unverified_or_different"
     if first["value"] is None or second["value"] is None:
@@ -1089,7 +1110,12 @@ def _compare_declared(left, right, declaration):
         },
         "treatment_differences": [
             key
-            for key in (*matched_controls, *TIMING_CONTROLS, "embedder_identity")
+            for key in (
+                *matched_controls,
+                *TIMING_CONTROLS,
+                "retrieval_diagnostics",
+                "embedder_identity",
+            )
             if _comparison_value(arms[0], key) != _comparison_value(arms[1], key)
         ],
         "matched_cases": 0,
@@ -1272,6 +1298,30 @@ def review_saved_case(
 ) -> dict:
     """Resolve one opaque report locator against explicitly selected private artifacts."""
     run = _load_run(folder)
+    return _review_projected_case(folder, locator, run, source_run=source_run)
+
+
+def review_saved_execution(folder, *, record, manifest_sha256):
+    """Resolve a judge's selected runtime identity through its private case locator."""
+    run = _load_run(folder)
+    if run["provenance"]["manifest_sha256"] != manifest_sha256:
+        raise ValueError("private case manifest does not match the selected source")
+    rows = [
+        row
+        for row in run["rows"]
+        if (row["case"], row["repetition"], row["observation"])
+        == (
+            _identifier(record.scenario_id),
+            record.repetition,
+            _identifier(record.run_id),
+        )
+    ]
+    if len(rows) != 1:
+        raise ValueError("private case locator is unavailable or ambiguous")
+    return _review_projected_case(folder, rows[0]["locator"], run, source_run=None)
+
+
+def _review_projected_case(folder, locator, run, *, source_run):
     if "canonical_artifact_digest_mismatch" in run["diagnostics"]:
         raise ValueError("case review source does not match its registered artifacts")
     row = next((item for item in run["rows"] if item["locator"] == locator), None)
@@ -1379,6 +1429,28 @@ def review_saved_case(
         raise ValueError(
             "private judgment does not match the original application observation"
         )
+    if task_observation is not None and (
+        faithfulness := judgments.get("claim_faithfulness")
+    ):
+        reference = record["provenance"].get("application_judge_evidence")
+        if reference is not None:
+            from backend.evaluation.application_judge_evidence import (
+                verify_analyst_input,
+            )
+            from backend.evaluation.learner_tasks import Observation
+
+            verified = verify_analyst_input(
+                Observation.model_validate(task_observation)
+            )
+            if (
+                verified is None
+                or verified.reference != reference
+                or faithfulness.get("judge_evidence_sha256")
+                != reference.get("judge_evidence_sha256")
+            ):
+                raise ValueError(
+                    "private judgment does not match the verified model input"
+                )
     return {
         "locator": locator,
         "provenance": run["provenance"],

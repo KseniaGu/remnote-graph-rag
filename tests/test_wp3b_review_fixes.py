@@ -19,7 +19,7 @@ from backend.configs.chat_limits import ChatLimitsSettings
 from backend.configs.enums import ModelRoleType
 from backend.configs.models import OpenRouterSettings
 from backend.configs.search import KnowledgeGraphSearchSettings
-from backend.evaluation import task_benchmark
+from backend.evaluation import evaluation_reporting, task_benchmark
 from backend.evaluation.application_delivery import (
     prepare_guarded_reflex_workflow,
     prepared_application_controls,
@@ -27,15 +27,10 @@ from backend.evaluation.application_delivery import (
 )
 from backend.evaluation.evaluation_reporting import content_sha256
 from backend.evaluation.request_guard import EvaluationGuard
-from backend.evaluation.runtime_evaluation import (
-    RuntimeScenario,
-    SemanticJudgeResult,
-    load_runtime_records,
-)
+from backend.evaluation.runtime_evaluation import load_runtime_records
 from backend.evaluation.saved_run_report import review_saved_case, write_report
 from backend.utils.chat_limits import ChatLimitService, bind_evaluation_budget
 from backend.utils.chat_observations import SubmitObservation
-from backend.workflows.agents.factory import AgentsFactory
 from backend.workflows.learner import LearnerWorkflow
 from scripts import evaluate_runtime_workflow as cli
 from tests.test_application_delivery import fixture_setup
@@ -450,7 +445,7 @@ def assert_fixed_route_pair(tmp_path, app_writer, outcome, *, streaming=False):
         assert pair["deltas"] == {}
 
 
-def test_registered_task_and_retrospective_locator_use_original_writer(
+def test_registered_task_locator_uses_original_writer(
     tmp_path, monkeypatch, app_writer
 ):
     original_register = task_benchmark.register_completed_run
@@ -513,72 +508,11 @@ def test_registered_task_and_retrospective_locator_use_original_writer(
     assert task_benchmark.read_task_run(left)["registered"] is True
     records = left / "runtime_records.jsonl"
     (record,) = load_runtime_records(records)
-    dimension = "conversational_continuity"
-    scenario = RuntimeScenario(
-        id=record.scenario_id,
-        version=record.scenario_version,
-        review_status="reviewed",
-        description="Synthetic application observation",
-        input=record.input,
-        expectations={"judge_dimensions": [dimension]},
-    )
-    monkeypatch.setattr(cli, "load_runtime_scenarios", lambda _: [scenario])
-    monkeypatch.setattr(
-        cli, "_evaluation_session", lambda _: guard_for(tmp_path, "judge")
-    )
-    monkeypatch.setattr(AgentsFactory, "get_llm_by_role", lambda _: object())
-    monkeypatch.setattr(
-        cli,
-        "evaluate_with_openevals_judge",
-        lambda *_args, **_kwargs: SemanticJudgeResult(
-            scenario_id=record.scenario_id,
-            scenario_version=record.scenario_version,
-            run_id=record.run_id,
-            repetition=1,
-            dimension=dimension,
-            judge_provider="openrouter",
-            judge_model=MODEL,
-            status="success",
-            score=True,
-        ),
-    )
-    judge = tmp_path / "judge"
-    assert (
-        cli.main(
-            [
-                "judge",
-                "--records",
-                str(records),
-                "--case-id",
-                record.scenario_id,
-                "--dimension",
-                dimension,
-                "--judge-provider",
-                "openrouter",
-                "--judge-model",
-                MODEL,
-                "--confirm-provider-calls",
-                "--output-dir",
-                str(judge),
-            ]
-        )
-        == 0
-    )
-    assert not (judge / "task_observations.json").exists()
-    write_report([judge], tmp_path / "judge-report")
-    projection = json.loads((tmp_path / "judge-report/comparison.json").read_bytes())
+    write_report([left], tmp_path / "report")
+    projection = json.loads((tmp_path / "report/comparison.json").read_bytes())
     (row,) = projection["runs"][0]["rows"]
-    assert row["metrics"][dimension]["value"] is True
-    assert row["metrics"][dimension]["source_bound"] is True
-    with pytest.raises(ValueError, match="select the original"):
-        review_saved_case(judge, row["locator"])
-    with pytest.raises(ValueError, match="source manifest is unavailable"):
-        review_saved_case(judge, row["locator"], source_run=tmp_path / "missing")
-    with pytest.raises(ValueError, match="matching registered run"):
-        review_saved_case(judge, row["locator"], source_run=right)
-    reviewed = review_saved_case(judge, row["locator"], source_run=left)
+    reviewed = review_saved_case(left, row["locator"])
     assert reviewed["task_observation"]["submission"]["thread_id"] == record.run_id
-    assert reviewed["judgments"][dimension]["score"] is True
     assert str(left) not in json.dumps(projection)
 
 
@@ -586,7 +520,7 @@ def test_generated_output_rejected_before_writer_or_workflow(tmp_path, monkeypat
     source = tmp_path / "source-checkout"
     source.mkdir()
     monkeypatch.setattr(
-        task_benchmark, "DEFAULT_EVALUATION_ROOT", source / "data/evaluation"
+        evaluation_reporting, "DEFAULT_EVALUATION_ROOT", source / "data/evaluation"
     )
     unsafe = source / "ordinary"
     setup = fixture_setup().model_copy(

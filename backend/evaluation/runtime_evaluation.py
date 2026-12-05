@@ -590,6 +590,9 @@ class SemanticJudgeResult(StrictModel):
     source_observation_sha256: str | None = None
     delivery_sha256: str | None = None
     admitted_evidence_sha256: str | None = None
+    judge_evidence_sha256: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     framework: str = "openevals"
     judge_provider: str
     judge_model: str
@@ -1663,6 +1666,7 @@ def evaluate_with_openevals_judge(
     configured_output_token_limit: int | None = None,
     evaluator_factory: Any | None = None,
     strict_structured_output: bool = False,
+    verified_application_evidence: dict[str, Any] | None = None,
     structured_output_method: Literal[
         "function_calling", "json_schema", "json_mode"
     ] = "function_calling",
@@ -1680,6 +1684,11 @@ def evaluate_with_openevals_judge(
         )
 
     transport_metadata: dict[str, Any] = {}
+    evidence_ids = (
+        [verified_application_evidence["evidence_id"]]
+        if verified_application_evidence is not None
+        else record.evidence_ids
+    )
 
     def error(
         reason: str,
@@ -1712,7 +1721,7 @@ def evaluate_with_openevals_judge(
                 transport_metadata=transport_metadata,
                 normalized_untrusted=judge_provider == "openrouter",
             ),
-            evidence_ids=record.evidence_ids,
+            evidence_ids=evidence_ids,
         )
 
     required_worker = SEMANTIC_JUDGE_REQUIRED_FINAL_WORKERS[dimension]
@@ -1728,7 +1737,13 @@ def evaluate_with_openevals_judge(
             "final response is absent; judge call was not attempted", status="skipped"
         )
     if dimension == "claim_faithfulness":
-        if record.evidence_capture_status != "captured" or not record.bounded_evidence:
+        if verified_application_evidence is not None:
+            evidence = [verified_application_evidence]
+        elif record.evidence_capture_status == "captured" and record.bounded_evidence:
+            evidence = [
+                item.model_dump(mode="json") for item in record.bounded_evidence
+            ]
+        else:
             return error(
                 "bounded evidence is unavailable; judge call was not attempted",
                 status="skipped",
@@ -1749,10 +1764,7 @@ def evaluate_with_openevals_judge(
                         raw_assessment = evaluator(
                             request=record.input.user_message,
                             response=record.final_response,
-                            evidence=[
-                                item.model_dump(mode="json")
-                                for item in record.bounded_evidence
-                            ],
+                            evidence=evidence,
                         )
                     finally:
                         attempted = state["attempted"]
@@ -1791,10 +1803,7 @@ def evaluate_with_openevals_judge(
                                         {
                                             "request": record.input.user_message,
                                             "response": record.final_response,
-                                            "evidence": [
-                                                item.model_dump(mode="json")
-                                                for item in record.bounded_evidence
-                                            ],
+                                            "evidence": evidence,
                                         },
                                         ensure_ascii=False,
                                     )
@@ -1853,7 +1862,7 @@ def evaluate_with_openevals_judge(
                 transport_metadata=transport_metadata,
                 normalized_untrusted=judge_provider == "openrouter",
             ),
-            evidence_ids=record.evidence_ids,
+            evidence_ids=evidence_ids,
             supported_claims=supported,
             partial_claims=partial,
             unsupported_claims=unsupported,

@@ -42,6 +42,10 @@ from backend.utils.chat_limits import (
 from backend.utils.chat_observations import capture_submit_observations
 from backend.utils.chat_tracing import without_automatic_tracing
 from backend.utils.session_memory import summarize_older_messages
+from backend.workflows.agents.retrieval_diagnostics import (
+    capture_retrieval_review,
+    prepare_retrieval_diagnostics,
+)
 from backend.workflows.learner_reflex import ReflexLearnerWorkflow
 
 _NATIVE_EVENTS = {
@@ -118,6 +122,19 @@ class _WorkflowObservation:
             for message in messages
             if message.turn_id == turn_id and message.response_id
         }
+
+    def retain_response_binding(self, response_id, message_id, invocation, content):
+        if self.private_review is not None:
+            try:
+                self.private_review.retain_response_binding(
+                    response_id, message_id, invocation, content
+                )
+            except Exception:
+                self.private_review.data.setdefault("response_bindings", {})[
+                    response_id
+                ] = {
+                    "availability": "capture_failed",
+                }
 
     async def runtime(self, wrapper, retrieval_settings, wire, serving, measurement):
         if self.started is None or self.context is None:
@@ -307,11 +324,13 @@ def run_reflex_task_benchmark(
     wrapper = state = memory = None
     session_id = None
     document_lookup = get_document
+    diagnostic_turn_ids = setup.diagnostic_turn_ids
 
     async def submit(expected: Submission) -> Observation:
         nonlocal wrapper, state, memory, session_id, document_lookup
         if wrapper is None:
-            wrapper = prepare_workflow(limits)
+            with prepare_retrieval_diagnostics(bool(diagnostic_turn_ids)):
+                wrapper = prepare_workflow(limits)
             if wrapper._graph is None:
                 raise EvaluationBudgetUnavailable(
                     "evaluation requires an explicitly prepared workflow"
@@ -354,11 +373,15 @@ def run_reflex_task_benchmark(
         )
         if private_review is not None:
             private_review.configure(wrapper._workflow)
+        capture_diagnostics = expected.turn_id in diagnostic_turn_ids
         observer = _WorkflowObservation(expected, private_review)
         services = _SubmitServices(wrapper, limits, memory, document_lookup, observer)
         serving = {}
         with (
             without_automatic_tracing(),
+            capture_retrieval_review(
+                private_review.observe_retrieval if capture_diagnostics else None
+            ),
             capture_submit_observations() as observations,
             _capture_openrouter_wire_usage(wrapper, serving_by_id=serving) as wire,
         ):
@@ -481,6 +504,9 @@ def run_reflex_task_benchmark(
                 rendered_artifacts=private_review.field(
                     [item.model_dump(mode="json") for item in artifacts]
                 ),
+            )
+            private_review.finish_retrieval(
+                enabled=capture_diagnostics, snapshot=setup.storage_snapshot
             )
         return Observation(
             submission=actual,

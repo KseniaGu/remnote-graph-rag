@@ -65,6 +65,7 @@ from backend.utils.helpers import (
     make_json_serializable,
     require_dependency,
 )
+from backend.workflows.agents.retrieval_diagnostics import observe_legacy_retriever
 
 load_dotenv(find_dotenv())
 
@@ -1139,6 +1140,7 @@ class KnowledgeGraphIndexer:
                 **retriever_params.get("VectorIndexRetriever")
             )
             sub_retrievers.append(vector_retriever)
+        context_retriever = None
         if retriever_params.get("VectorContextRetriever"):
             # Vector search + Graph traversal on the results (returns only triplets)
             # Disable Neo4j's vector_query so retriever uses Redis vector store instead
@@ -1151,9 +1153,12 @@ class KnowledgeGraphIndexer:
             )
             sub_retrievers.append(context_retriever)
 
-        return self.index.as_retriever(
+        retriever = self.index.as_retriever(
             sub_retrievers=sub_retrievers, **retriever_params
         )
+        if context_retriever is not None:
+            observe_legacy_retriever(retriever, context_retriever)
+        return retriever
 
     def get_query_engine(
         self, query_engine_params: dict[str, Any] | None = None

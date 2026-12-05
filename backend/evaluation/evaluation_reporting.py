@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import stat
 import statistics
 import subprocess
 import uuid
@@ -53,6 +55,37 @@ def allocate_run_dir(run_kind: str, root: Path = DEFAULT_EVALUATION_ROOT) -> Pat
     timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     run_id = f"{timestamp}_{run_kind}_{uuid.uuid4().hex[:8]}"
     return root / "runs" / run_id
+
+
+def require_private_evaluation_output(
+    output: Path, private_scratch: Path | None, *, synthetic: bool = False
+) -> Path:
+    """Resolve a private run destination inside excluded storage or approved scratch."""
+    directory = output.resolve()
+    evaluation_root = DEFAULT_EVALUATION_ROOT.absolute()
+    if directory != evaluation_root and directory.is_relative_to(evaluation_root):
+        return directory
+    if directory.is_relative_to(
+        Path("/tmp").resolve()
+    ) and not directory.is_relative_to(evaluation_root.parents[1].resolve()):
+        if synthetic:
+            return directory
+        if private_scratch is not None:
+            scratch = private_scratch.resolve()
+            if (
+                directory != scratch
+                and directory.is_relative_to(scratch)
+                and scratch.is_dir()
+            ):
+                attributes = scratch.stat()
+                if (
+                    attributes.st_uid == os.getuid()
+                    and not stat.S_IMODE(attributes.st_mode) & 0o077
+                ):
+                    return directory
+    raise ValueError(
+        "private evaluation output requires excluded evaluation storage or approved private scratch"
+    )
 
 
 def register_completed_run(

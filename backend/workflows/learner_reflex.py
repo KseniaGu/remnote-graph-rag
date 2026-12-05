@@ -555,6 +555,13 @@ class ReflexLearnerWorkflow:
                         if len(candidates) == 1
                         else str(uuid.uuid4()),
                     )
+                    if evaluation_observer is not None:
+                        evaluation_observer.retain_response_binding(
+                            result.data["response_id"],
+                            message.id,
+                            stage.invocation_id,
+                            message.content,
+                        )
                 yield result
 
         error = None

@@ -25,6 +25,7 @@ from backend.evaluation.runtime_evaluation import (
 from backend.utils.session_memory import summarize_older_messages, workflow_history
 from backend.workflows.presentation import (
     GraphArtifact,
+    GraphEdge,
     Identity,
     Message,
     ResponseSource,
@@ -34,6 +35,20 @@ CASE_DIR = Path(__file__).parent / "cases" / "tasks"
 SCENARIOS = Path(__file__).parent / "cases" / "runtime" / "scenarios.json"
 Population = Literal["scripted_benchmark", "fault_injection", "generated_response"]
 Verdict = Literal["pass", "fail", "unscorable"]
+ArchitectureConcept = Literal["mamba", "state_space", "sequence_model", "selective_ssm"]
+GENERATED_BRANCH_POLICY = "prior-delivery-v5"
+
+_MAMBA_ALIASES = {
+    "mamba": {"mamba"},
+    "state_space": {"state space model", "state space models"},
+    "sequence_model": {"sequence model", "sequence models"},
+    "selective_ssm": {"selective ssm", "selective state space model"},
+}
+_MAMBA_RELATIONSHIPS = (
+    ("mamba_state_space_edge", "IS_A", "state_space"),
+    ("mamba_sequence_model_edge", "IS_A", "sequence_model"),
+    ("supported_alternative_edge", "PROPOSES", "selective_ssm"),
+)
 
 
 class Reference(StrictModel):
@@ -93,12 +108,32 @@ class Task(StrictModel):
 
 class TaskSuite(StrictModel):
     version: Literal["learner-tasks-v1"]
-    branch_policy: Literal["prior-delivery-v3", "prior-delivery-v4"]
+    branch_policy: Literal[
+        "prior-delivery-v3", "prior-delivery-v4", "prior-delivery-v5"
+    ]
     references: dict[str, Reference]
     tasks: list[Task]
+    mamba_concept_ids: dict[ArchitectureConcept, str] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
+    mamba_concept_snapshot: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_plan(self) -> TaskSuite:
+        if bool(self.mamba_concept_ids) != bool(self.mamba_concept_snapshot) or (
+            self.mamba_concept_ids
+            and (
+                self.branch_policy != GENERATED_BRANCH_POLICY
+                or any(not value.strip() for value in self.mamba_concept_ids.values())
+                or len(set(self.mamba_concept_ids.values()))
+                != len(self.mamba_concept_ids)
+            )
+        ):
+            raise ValueError(
+                "invalid snapshot concept identities for the branch policy"
+            )
         turns = [turn for task in self.tasks for turn in task.turns]
         if sorted(len(task.turns) for task in self.tasks) != [1] * 8 + [3] * 4:
             raise ValueError("expected eight single turns and four three-turn episodes")
@@ -321,6 +356,51 @@ def _delivered_anchor_relationships(
     ]
 
 
+def _mamba_architecture_edge(
+    suite: TaskSuite, artifact: GraphArtifact
+) -> tuple[str, tuple[str, str, str] | None]:
+    labels = {node.id: node.label for node in artifact.nodes}
+    normalized = {
+        key: " ".join(re.sub(r"[-_]", " ", label.casefold()).split())
+        for key, label in labels.items()
+    }
+    concepts = {identity: key for key, identity in suite.mamba_concept_ids.items()}
+
+    def matches(identity: str, key: str) -> bool:
+        if identity in concepts:
+            return concepts[identity] == key
+        return normalized[identity] in _MAMBA_ALIASES[key]
+
+    def edge_order(edge: GraphEdge):
+        return (
+            edge.source not in concepts,
+            edge.target not in concepts,
+            edge.source,
+            edge.target,
+            edge.relation_id or "",
+            edge.id,
+        )
+
+    outgoing = [
+        edge
+        for edge in artifact.edges
+        if not edge.synthetic and matches(edge.source, "mamba")
+    ]
+    for branch, predicate, target in _MAMBA_RELATIONSHIPS:
+        edge = min(
+            (
+                edge
+                for edge in outgoing
+                if edge.predicate == predicate and matches(edge.target, target)
+            ),
+            key=edge_order,
+            default=None,
+        )
+        if edge is not None:
+            return branch, (labels[edge.source], edge.predicate, labels[edge.target])
+    return "missing_edge", None
+
+
 def obtained_web_evidence_status(
     suite: TaskSuite,
     turn: Turn,
@@ -412,14 +492,24 @@ def make_submission(
             return None
         response = prior.response.content if prior.response else ""
         artifact = prior.artifact
-        use_delivered_graph = (
-            suite.branch_policy == "prior-delivery-v4"
-            and prior.population == "generated_response"
+        generated_map = (
+            prior.population == "generated_response"
             and task.id == "explain-to-map"
             and prior.submission.turn_id == "explain-to-map.t2"
             and turn.id == "explain-to-map.t3"
         )
-        if artifact is None:
+        use_delivered_graph = (
+            generated_map and suite.branch_policy == "prior-delivery-v4"
+        )
+        reviewed_map = (
+            generated_map
+            and suite.branch_policy == GENERATED_BRANCH_POLICY
+            and artifact is not None
+        )
+        if reviewed_map:
+            selected_branch, selected_edge = _mamba_architecture_edge(suite, artifact)
+            relationships = [selected_edge] if selected_edge else []
+        elif artifact is None:
             relationships = []
         elif use_delivered_graph:
             relationships = _delivered_anchor_relationships(
@@ -429,7 +519,10 @@ def make_submission(
             relationships = supported_relationships(suite, turn.sources, artifact)
         absent = not response.strip() and artifact is None
         for branch in turn.branches:
-            if branch.edge and branch.edge not in relationships:
+            if reviewed_map:
+                if branch.id != selected_branch:
+                    continue
+            elif branch.edge and branch.edge not in relationships:
                 continue
             if branch.from_output == "supported_relationship":
                 if not relationships:
@@ -445,7 +538,9 @@ def make_submission(
                     )
                 ):
                     continue
-            elif branch.from_output == "artifact" and use_delivered_graph:
+            elif branch.from_output == "artifact" and (
+                use_delivered_graph or reviewed_map
+            ):
                 if artifact is None:
                     continue
             else:
@@ -483,6 +578,11 @@ def make_submission(
                 head, predicate, tail = relationships[0]
                 prompt = prompt.format(head=head, predicate=predicate, tail=tail)
                 referent = " → ".join((head, predicate, tail))
+            if reviewed_map:
+                if selected_edge is None:
+                    prompt = "How does Mamba relate to state-space models?"
+                else:
+                    referent = " → ".join(selected_edge)
             if referent == "{prior_referent}":
                 referent = prior.submission.referent
             source = {"source_turn_id": prior.submission.presentation_turn_id}

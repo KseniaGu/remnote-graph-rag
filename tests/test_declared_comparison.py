@@ -1,6 +1,8 @@
 import hashlib
 import json
 
+import pytest
+
 from backend.evaluation.evaluation_reporting import content_sha256
 from backend.evaluation.saved_run_report import review_saved_case
 from scripts.build_evaluation_report import main
@@ -451,12 +453,13 @@ def test_unpinned_serving_only_pairs_for_declared_routing_policy(tmp_path):
     assert report["comparison"]["pairs"][0]["deltas"]["tool_calls"] == 0
 
 
-def test_runtime_comparison_withholds_pairs_across_branch_policies(tmp_path):
+@pytest.mark.parametrize("later", ["prior-delivery-v4", "prior-delivery-v5"])
+def test_runtime_comparison_withholds_pairs_across_branch_policies(tmp_path, later):
     left = runtime_arm(
         tmp_path / "v3", branch_policy=content_sha256("prior-delivery-v3")
     )
     right = runtime_arm(
-        tmp_path / "v4", prompt="b", branch_policy=content_sha256("prior-delivery-v4")
+        tmp_path / later, prompt="b", branch_policy=content_sha256(later)
     )
     report = declared_report(
         tmp_path, "runtime", left, right, "prompts", ("a" * 64, "b" * 64)
@@ -465,6 +468,45 @@ def test_runtime_comparison_withholds_pairs_across_branch_policies(tmp_path):
     assert comparison["reason"] == "required_control_unverified_or_different"
     assert comparison["matched_cases"] == 0
     assert comparison["metric_pairs"] == {}
+
+
+@pytest.mark.parametrize(
+    "left_turns,right_turns,comparable",
+    [
+        (None, [], True),
+        (None, ["turn-a"], False),
+        (["turn-a"], ["turn-b"], False),
+        (["turn-a"], ["turn-a"], True),
+    ],
+)
+def test_declared_timing_requires_matching_effective_retrieval_capture(
+    tmp_path,
+    left_turns,
+    right_turns,
+    comparable,
+):
+    left = runtime_arm(tmp_path / "off")
+    right = runtime_arm(tmp_path / "on", prompt="b")
+    for run, captured_turns in ((left, left_turns), (right, right_turns)):
+        path = run / "manifest.json"
+        manifest = json.loads(path.read_bytes())
+        controls = manifest["comparison_controls"]
+        if captured_turns is not None:
+            controls["retrieval_diagnostics"] = content_sha256(captured_turns)
+        path.write_text(json.dumps(manifest))
+        records = run / "runtime_records.jsonl"
+        record = json.loads(records.read_bytes())
+        record["provenance"]["timing_boundary"] = controls["timing_boundary"]
+        records.write_text(json.dumps(record) + "\n")
+    report = declared_report(
+        tmp_path, "runtime", left, right, "prompts", ("a" * 64, "b" * 64)
+    )["comparison"]
+    assert (
+        "retrieval_diagnostics" in report["treatment_differences"]
+    ) is not comparable
+    [pair] = report["pairs"]
+    assert pair["deltas"]["tool_calls"] == 1
+    assert ("latency_seconds" in pair["deltas"]) is comparable
 
 
 def test_app_prompt_comparison_uses_each_arms_own_saved_judgment(tmp_path):

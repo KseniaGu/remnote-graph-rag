@@ -391,6 +391,12 @@ Hosted CI additionally uses an isolated network namespace for system-wide denial
 a local harness run establishes Python socket denial. Hosted CI results remain
 unverified until an actual workflow run is inspected.
 
+Generated Reflex evaluation persists its selected suite and uses v5 for the
+Mamba map follow-up by default. Approved private case review can retain
+retrieval diagnostics and make exact saved Analyst context eligible for a
+declared judgment. The scripted task default remains v3.
+[Runtime evaluation guide](runtime_evaluation.md#private-application-evidence)
+
 The prepared-storage smoke tests are a separate integration boundary: they need
 a compatible final storage snapshot and a local embedding model, and are marked
 `local_assets`. The default harness skips them with explicit reasons. After
