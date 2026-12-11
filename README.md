@@ -82,6 +82,24 @@ The [evaluation overview](reports/evaluation/README.md) and [detailed system rep
 The [separate optimization experiment](reports/evaluation/experiments/README.md) compares retrieval variants and does not supply system-evaluation scores.
 
 Run a suite with `python scripts/evaluate.py {retrieval,offline,live,judge,tasks}`.
+The full WP3D learner baseline has a separate guarded launcher at
+`python -m scripts.run_wp3d_baseline`. Its offline preview constructs no
+requests. Collection requires a reviewed v5 benchmark, exact owner grant,
+fresh key-scoped free-request evidence and a verified fixed serving route.
+A separate, opt-in metadata helper can populate the approved quota slots.
+An independently approved same-day trial plan and each one-use grant can bind
+a daily ceiling of 360 while keeping 120 reservations per run. Historical
+unmarked approvals retain both ceilings at 120.
+The guarded adapter verifies the outgoing fixed route, stops on a positive
+serving contradiction or explicit HTTP/SSE 429, and retains provider reservations.
+Hosted deployment metadata is optional for the WP3D fixed-route evidence policy.
+A reviewed private transfer-policy digest binds the same exact model-input
+masking to the application baseline and subsequent WP4 comparisons.
+Retrospective semantic assessment uses saved application artifacts and
+`python -m backend.evaluation.semantic_pilot`. The command supports local
+fixture replay and a separately approved hosted pilot for the ten pinned
+Trial 2 selections. The hosted pilot uses its own private resumable ledger.
+[Full baseline and replay](docs/full_evaluation_report_runbook.md#full-wp3d-learner-baseline)
 The `tasks` command runs the 12-task, 20-submit scripted learner suite without
 provider calls. Learner fallback checks distinguish verified empty results from
 reviewed inadequate evidence. Use `python scripts/evaluate.py tasks --read-run RUN_DIR`
@@ -101,6 +119,8 @@ after collection writes the manifests. That command accepts run directories or
 exact manifest paths. Prepared retrieval uses the selected storage manifest to verify
 reviewed relevance labels. Use `--declaration DECLARATION.json` to evaluate an
 explicit, verified treatment in a prepared retrieval, runtime, or judge pair.
+The V2 declaration can reuse a registered full baseline for a predeclared
+candidate subset with matched controls.
 [Offline fixture and archive recipes](docs/full_evaluation_report_runbook.md)
 
 Controlled live evaluations use a fresh output directory and keep a private checkpoint of completed observations if a batch stops. Cases requiring web research need `--allow-tavily` and a positive `--max-web-attempts`. [Runtime evaluation guide](docs/runtime_evaluation.md#commands)

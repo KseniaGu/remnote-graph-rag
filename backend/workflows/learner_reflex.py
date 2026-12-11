@@ -47,6 +47,7 @@ from backend.utils.chat_tracing import (
     TraceCapture,
     without_automatic_tracing,
 )
+from backend.utils.evaluation_transfer import redact
 from backend.utils.helpers import logger
 from backend.workflows.agents.retrieval_evidence import resolve_note_chunks
 from backend.workflows.learner import LearnerWorkflow
@@ -542,7 +543,8 @@ class ReflexLearnerWorkflow:
                     invocation_message_ids.add(message.id)
                     emitted_ids.add(message.id)
                 emitted_messages.append(message)
-                result = self._response_event(message.content, agent, message)
+                content = redact(message.content)
+                result = self._response_event(content, agent, message)
                 if stage:
                     candidates = [
                         stream.response_id
@@ -560,7 +562,7 @@ class ReflexLearnerWorkflow:
                             result.data["response_id"],
                             message.id,
                             stage.invocation_id,
-                            message.content,
+                            content,
                         )
                 yield result
 

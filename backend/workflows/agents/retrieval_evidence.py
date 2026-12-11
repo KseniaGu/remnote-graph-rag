@@ -13,6 +13,7 @@ from backend.configs.constants import (
     RELATION_DROP_SCORE,
     WORKFLOW_LOGGING,
 )
+from backend.utils.evaluation_transfer import redact, redact_clipped, redact_prefix
 from backend.utils.helpers import get_logger
 from backend.workflows.agents.retrieval_access import RetrievalStoreAccess
 from backend.workflows.agents.retrieval_diagnostics import observe_retrieval
@@ -128,9 +129,11 @@ def note_source(
         else stored_string(raw.get("source_id")),
         chunk_id=chunk_id,
         note_id=stored_string(raw.get("note_id")),
-        title=stored_string(raw.get("note_title")) or stored_string(raw.get("title")),
-        path=path,
-        summary=stored_string(raw.get("postprocess_chunk_summary")),
+        title=redact(
+            stored_string(raw.get("note_title")) or stored_string(raw.get("title"))
+        ),
+        path=[redact(part) for part in path],
+        summary=redact(stored_string(raw.get("postprocess_chunk_summary"))),
         retrieval_score=retrieval_score
         if retrieval_score is not None and isfinite(retrieval_score)
         else None,
@@ -173,7 +176,8 @@ def resolve_note_chunks(
         ):
             continue
         source = note_source(metadata, chunk_id)
-        source.excerpt = RetrievalStoreAccess.node_text(document).strip()[:500] or None
+        text = RetrievalStoreAccess.node_text(document).strip()
+        source.excerpt = redact_prefix(text, text[:500]) or None
         if source.title or source.path or source.excerpt or source.summary:
             sources.append(source)
     return sources
@@ -306,7 +310,7 @@ def format_search_results(
                 line = _clean(
                     f"[RELATION] {evidence.raw_relation} (Score: {_score_for_display(evidence.score):.2f})"
                 )
-                query_lines.append(line)
+                query_lines.append(redact(line))
                 observed(
                     "rendered",
                     start=line_start,
@@ -349,7 +353,9 @@ def format_search_results(
                         else f" (Score: {_score_for_display(evidence.score):.2f})"
                     )
                     prefix = f"[SOURCE]{score_tag} "
-                    line = prefix + _clean(clipped)
+                    line = prefix + _clean(
+                        redact_clipped(evidence.text.strip(), clipped)
+                    )
                     query_lines.append(line)
                     observed(
                         "rendered",
@@ -383,7 +389,7 @@ def format_search_results(
             for path in _evidence_paths(evidence):
                 if path and path not in seen_paths_global:
                     seen_paths_global.add(path)
-                    line = f"[SOURCE PATH] {_clean(path)}"
+                    line = f"[SOURCE PATH] {_clean(redact(path))}"
                     query_lines.append(line)
                     line_start += len(line) + 1
 

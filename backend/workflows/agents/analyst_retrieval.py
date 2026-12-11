@@ -13,6 +13,7 @@ from backend.configs.constants import (
 )
 from backend.configs.models import RerankerSettings
 from backend.configs.search import KnowledgeGraphSearchSettings
+from backend.utils.evaluation_transfer import redact, redact_clipped
 from backend.utils.helpers import get_logger
 from backend.workflows.agents.retrieval_access import (
     POSTPROCESSED_CHUNK_KIND,
@@ -1197,12 +1198,12 @@ class AnalystRetrievalPipeline:
 
     def _format_source_payload(self, source: SourceCandidate, display_text: str) -> str:
         truncated = len(display_text) > MAX_SOURCE_CHARS
-        source_text = self._truncate(display_text, MAX_SOURCE_CHARS)
+        source_text = redact_clipped(
+            display_text, self._truncate(display_text, MAX_SOURCE_CHARS)
+        )
         summary = self._source_summary(source)
         if truncated and summary:
-            return (
-                f"Summary: {self._truncate_to_length(summary, 240)} Text: {source_text}"
-            )
+            return f"Summary: {redact_clipped(summary, self._truncate_to_length(summary, 240))} Text: {source_text}"
         return source_text
 
     def _format_hidden_evidence_display(
@@ -1218,7 +1219,7 @@ class AnalystRetrievalPipeline:
             if summary:
                 return (
                     f"Evidence chunk: {chunk_id}; "
-                    f"Summary: {self._clean(self._truncate_to_length(summary, 180))}"
+                    f"Summary: {self._clean(redact_clipped(summary, self._truncate_to_length(summary, 180)))}"
                 )
             return f"Evidence chunk: {chunk_id}"
         return None
@@ -1588,9 +1589,9 @@ class AnalystRetrievalPipeline:
                     used += (1 if fitted else 0) + len(
                         clipped.removesuffix(TRUNCATED_LINE_SUFFIX)
                     )
-                    fitted.append(clipped)
+                    fitted.append(redact_clipped(line, clipped))
                 break
-            fitted.append(line)
+            fitted.append(redact(line))
             used += line_len
         if len(fitted) <= 1:
             return ""

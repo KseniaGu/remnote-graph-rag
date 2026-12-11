@@ -33,6 +33,7 @@ from backend.utils.chat_limits import (
     truncate_text,
 )
 from backend.utils.chat_observations import ProviderAttempt
+from backend.utils.evaluation_transfer import redact
 from backend.utils.helpers import get_logger
 from backend.workflows.agents.retrieval_access import RetrievalStoreAccess
 from backend.workflows.agents.retrieval_diagnostics import (
@@ -244,6 +245,7 @@ def search_knowledge_base(
     )
 
     def result_with_evidence(text: str, spans: list[EvidenceSpan]):
+        text = redact(text)
         context = truncate_text(text, context_limit)
         limit = (
             len(context)

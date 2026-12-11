@@ -525,7 +525,7 @@ def _runtime_row(result, record, judges):
     }
 
 
-def _load_run(folder):
+def _load_run(folder, *, comparison_source=None):
     manifest_path = folder / "manifest.json"
     if not folder.is_dir():
         raise ValueError("selected run directory does not exist")
@@ -709,36 +709,15 @@ def _load_run(folder):
                     checkpoints[name] = None
                     if "malformed_checkpoint" not in diagnostics:
                         diagnostics.append("malformed_checkpoint")
-    counts = {
-        key: sum(row["outcome"] == key for row in rows)
-        for key in ("passed", "failed", "unscored")
-    }
-    counts["scored"] = counts["passed"] + counts["failed"]
-    counts["rows"] = len(rows)
-    observation_attempts = [
-        row["usage"]["provider_attempts"]["value"]
-        for row in rows
-        if row["outcome"] != "unscored" and "usage" in row
-    ]
-    observed_attempts = [
-        value for value in observation_attempts if _count(value) is not None
-    ]
+    if comparison_source is not None:
+        comparison_source.update(manifest=manifest, artifacts=artifact_bytes)
     return {
         "provenance": provenance,
         "rows": rows,
-        "counts": counts,
+        "counts": _outcome_counts(rows),
         "diagnostics": diagnostics,
         "checkpoints": checkpoints,
-        "scored_observation_usage": {
-            "provider_attempts": _metric(
-                sum(observed_attempts)
-                if observed_attempts
-                and len(observed_attempts) == len(observation_attempts)
-                else None,
-                "observation_usage_incomplete",
-            ),
-            "attempt_counts_available": len(observed_attempts),
-        },
+        "scored_observation_usage": _scored_observation_usage(rows),
         "spending": {
             "provider_attempts": _metric(
                 budget.get(
@@ -753,6 +732,32 @@ def _load_run(folder):
                 )
             ),
         },
+    }
+
+
+def _outcome_counts(rows):
+    counts = {
+        key: sum(row["outcome"] == key for row in rows)
+        for key in ("passed", "failed", "unscored")
+    }
+    counts["scored"] = counts["passed"] + counts["failed"]
+    counts["rows"] = len(rows)
+    return counts
+
+
+def _scored_observation_usage(rows):
+    attempts = [
+        row["usage"]["provider_attempts"]["value"]
+        for row in rows
+        if row["outcome"] != "unscored" and "usage" in row
+    ]
+    observed = [value for value in attempts if _count(value) is not None]
+    return {
+        "provider_attempts": _metric(
+            sum(observed) if observed and len(observed) == len(attempts) else None,
+            "observation_usage_incomplete",
+        ),
+        "attempt_counts_available": len(observed),
     }
 
 
@@ -1247,16 +1252,22 @@ def _compare_declared(left, right, declaration):
 
 def _render(report):
     lines = ["# Saved evaluation", ""]
+    comparison = report["comparison"]
+    selection = comparison.get("selection") if comparison else None
+    excluded = (
+        {item["locator"] for item in selection["excluded"]} if selection else set()
+    )
     for run in report["runs"]:
         p, counts = run["provenance"], run["counts"]
+        population = " in eligible pairs" if selection else ""
         lines += [
             f"## {p['run_id']} ({p['kind'] or 'unknown'}, {p['status']})",
             "",
-            f"{counts['passed']} passed, {counts['failed']} failed, {counts['unscored']} unscored.",
+            f"{counts['passed']} passed, {counts['failed']} failed, {counts['unscored']} unscored{population}.",
             "",
         ]
         for row in run["rows"]:
-            if row["outcome"] != "passed":
+            if row["outcome"] != "passed" and row["locator"] not in excluded:
                 lines.append(
                     f"- {row['outcome'].capitalize()} case `{row['case']}` at `{row['source_artifact']}:{row['source_line']}`."
                 )
@@ -1276,7 +1287,6 @@ def _render(report):
         for diagnostic in run["diagnostics"]:
             lines.append(f"- {diagnostic.replace('_', ' ').capitalize()}.")
         lines.append("")
-    comparison = report["comparison"]
     if comparison is not None:
         reason = comparison["reason"]
         lines.append(
@@ -1284,6 +1294,18 @@ def _render(report):
             if reason
             else f"{comparison['matched_cases']} matched cases. Deltas are right minus left."
         )
+        if selection:
+            lines.append(f"{len(excluded)} saved rows outside the eligible comparison.")
+            if "candidate_unsubmitted_turns" in selection:
+                lines.append(
+                    f"Observed {selection['baseline_observed_turns']}/{selection['baseline_planned_turns']} baseline "
+                    f"and {selection['candidate_observed_turns']}/{selection['candidate_planned_turns']} candidate turns. "
+                    f"The plan omitted {selection['baseline_omitted_turns']} baseline turns from comparison."
+                )
+                lines.append(
+                    f"Recorded episode stops left {selection['baseline_unsubmitted_turns']} planned baseline "
+                    f"and {selection['candidate_unsubmitted_turns']} planned candidate turns unsubmitted."
+                )
         for pair in comparison["pairs"][:3]:
             delta = pair["deltas"].get("context_precision_at_10")
             if delta is not None:
@@ -1498,12 +1520,27 @@ def write_report(
         if dest.is_symlink():
             raise ValueError("report destination is a symbolic link")
 
-    runs = [_load_run(folder) for folder in folders]
+    declaration = (
+        json.loads(declaration_path.read_bytes()) if declaration_path else None
+    )
     comparison = None
-    if declaration_path is not None:
-        comparison = _compare_declared(*runs, json.loads(declaration_path.read_bytes()))
-    elif len(runs) == 2:
-        comparison = _compare(*runs)
+    if isinstance(declaration, dict) and (
+        declaration.get("schema_version") == "evaluation-comparison-declaration-v2"
+    ):
+        from backend.evaluation.saved_run_comparison import compare_registered_runs
+
+        sources = [{}, {}]
+        runs = [
+            _load_run(folder, comparison_source=source)
+            for folder, source in zip(folders, sources, strict=True)
+        ]
+        comparison = compare_registered_runs(runs, sources, declaration)
+    else:
+        runs = [_load_run(folder) for folder in folders]
+        if declaration_path is not None:
+            comparison = _compare_declared(*runs, declaration)
+        elif len(runs) == 2:
+            comparison = _compare(*runs)
     report = {
         "schema_version": "evaluation-comparison-v1",
         "run_count": len(runs),

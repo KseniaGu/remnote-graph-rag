@@ -20,6 +20,7 @@ DEFAULT_EVALUATION_ROOT = ROOT / "data" / "evaluation"
 LIVE_RUNTIME_CHECKPOINT = "partial_runtime_records.jsonl"
 TASK_RUN_CHECKPOINT = "partial_task_run.json"
 REPORT_SCHEMA_VERSION = "graph-rag-evaluation"
+FIXED_ROUTE_EVIDENCE_POLICY = "fixed_route_v1"
 HASHED_RELATIVE_PATHS = (
     "pyproject.toml",
     "uv.lock",

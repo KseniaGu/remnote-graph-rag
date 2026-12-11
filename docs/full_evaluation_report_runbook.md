@@ -142,6 +142,58 @@ may contain the stop and any earlier completed judge results. It stays outside
 completed judge totals. For saved-input judging, prefer an exact runtime run ID
 or an explicitly reviewed records file.
 
+## Full WP3D learner baseline
+
+`python -m scripts.run_wp3d_baseline preview --help` and
+`python -m scripts.run_wp3d_baseline collect --help` describe the dedicated
+source-archive entry points. The preview builds a draft from the approved
+local pilot setup and prepared bytes using a dummy key and an inert index
+facade. Run it with the local socket-denial and test audit guards. Preview
+creates zero dispatch reservations. Use a fresh archive, output and scratch
+directory for each rehearsal.
+
+Collection is gated by a reviewed plan, the approved v5 suite digest, exact
+source and installed environment, named resource and transfer scope, current
+route and price evidence, and a separate one-run grant. The launcher pins
+the fixed upstream and disables fallback. An owner-reviewed quota
+observation supplies the free request count, UTC observation/reset and
+same-scope identity. Allocate any refresh slots in the original grant.
+When independently approved, three sequential trials on one UTC day use
+three one-use grants and a shared daily ceiling of 360. Each grant permits
+120 attempts, uses its own fresh initial and scheduled quota slots, and
+requires distinct run and output identities. The existing same-day ledger
+ceiling can tighten. When headroom is insufficient, seek a grant on a
+later UTC day. Keep each registered run or interrupted trial separate.
+The opt-in `scripts.wp3d_quota_metadata` helper uses a separate digest-pinned
+approval, credential file descriptor and a bounded GET to the key endpoint.
+It can populate the initial slot and supervise the application child while
+supplying updates eight and seventeen minutes after the initial observation.
+The worker consumes the same grant-pinned local files. Quota metadata reads
+are distinct from application reservations and submit latency. A detected
+serving contradiction on JSON or SSE stops the current submit at the
+transport boundary and is saved in the private checkpoint. An explicit SSE
+error code 429 follows the same stop and reservation handling as HTTP 429.
+Published capabilities and documented limits are reviewed evidence in the
+grant. Earlier hosted serving observations may be unavailable at entry.
+
+Apply the documented CPU/memory/scratch controls and outer interrupt timeout.
+A stale grant, missing refresh, reduced capacity, provider stop or accounting
+gap remains visible in the saved checkpoint and ledger.
+
+Private exact input, delivered prior history, outputs and evidence are enabled
+for every selected turn. Detailed retrieval diagnostics apply only to the
+approved case IDs and form a distinct timing stratum. Record application,
+prepared component and optional model-only measurements under their own
+boundaries. The retrospective path uses the registered run plus private
+case locators. Use `python -m backend.evaluation.semantic_pilot --help` for
+local replay and the separately approved Trial 2 hosted assessment. Hosted
+admission requires the sealed approval, exact payload index, private account
+ledger and evaluation key descriptor. Resume with the same approval and
+account while the original deadline and quota observation are usable. The
+ledger preserves prior reservations, charges and any unresolved attempt. See
+the [semantic pilot worksheet](work_packages/wp3d_semantic_pilot_worksheet.md)
+for the selected deliveries and transfer scope.
+
 ## Report one run or compare two
 
 ```bash
@@ -187,6 +239,56 @@ metric `conversational_continuity` retains its original rubric key.
 
 ### Declare a controlled comparison
 
+The `evaluation-comparison-declaration-v2` input can reuse a completed
+immutable full baseline for a workflow-code or retrieval-configuration
+experiment. Keep the same report JSON schema and case locator CLI. Include
+`kind`, `question`, the common `contract_sha256`, the planned ordered
+`candidate_task_ids` for a runtime pair or `candidate_cases` as ordered
+`[mode, case_id]` pairs for a prepared comparison, and a named `treatment`
+with left/right control digests. The `baseline` and `candidate` fields each
+contain `manifest_sha256` and the canonical `artifacts` map. Before the
+candidate runs, hash the declaration without the `candidate` field using
+`content_sha256` and store that value in its `comparison_plan_sha256`.
+The registered baseline keeps its original identities and plan.
+
+Runtime subset selection uses whole tasks. Both arms record their planned and
+observed turns and any unsubmitted episode suffix whose stop agrees with the
+saved prior delivery and branch policy. Reports distinguish deliberate subset
+omissions, missing baseline observations, missing candidate observations and
+incompatible branches. They recompute matched summaries on eligible
+observations, check verified outgoing serving controls and accounting for every
+reserved attempt, and permit a verified zero-attempt path. New WP3D manifests
+declare `serving_evidence_policy: fixed_route_v1` on both arms. Match configured
+role/model/provider, disabled fallback and applicable strict parameter controls.
+Missing hosted observations remain visible in response model/provider/fingerprint
+coverage and can pair under this policy. Positive contradictions, incompatible
+known deployments, unverified configured controls and unreconciled dispatches
+withhold affected deltas. Hosted internal variability remains uncontrolled.
+Unmarked V2 manifests retain their strict serving requirements. For the
+transfer-scoped WP3D baseline and WP4 candidate, match **transfer_policy_sha256**
+on both registered arms. This digest identifies the private versioned exact
+substitutions used before capture and validated again before dispatch. A
+mismatch, missing counterpart or invalid digest withholds controlled deltas.
+Raw policy values and paths stay out of public projections. For timing,
+keep ordinary and detailed retrieval-capture strata separate. A change in
+effective model/admission settings, assets, workflow, tools, or other held
+controls requires its own treatment or withholds pairing. An active application
+reranker requires verified loaded artifact and settings receipts before pairing.
+
+Scored prepared retrieval can produce the same-index controls with
+`--comparison-setup` using `schema_version` set to
+`evaluation-prepared-retrieval-setup-v2`. It takes the verified source
+archive, CPU encoder identity and effective parameters, immutable snapshot
+and sidecar identities, observed cache state, and optional review-bound
+labels. Pass the candidate's `plan_sha256` before collection. A full baseline
+may omit that digest. The label review binds the benchmark SHA-256, the
+selected manifest hashes and the snapshot asset digest. Reviewed rank labels
+stay snapshot-bound and unavailable deltas remain unavailable. This
+same-index route preserves the historical build-attestation gap. Index,
+corpus or encoder changes retain the stricter requirements below.
+
+The V1 declaration and saved artifacts remain replayable.
+
 Before collecting either arm, save a private plan with `schema_version` set
 to `evaluation-comparison-declaration-v1`, `kind` set to `runtime`, `retrieval`,
 or `judge`, an explicit `question`, and a `treatment` containing `field`,
@@ -200,7 +302,7 @@ byte digests. An explicit one-arm report emits both digests.
 
 | Pair | Supported treatment fields | Required controls |
 | --- | --- | --- |
-| Generated runtime | `prompts`, `serving_identity`, `routing_policy` | Match contract, case set, environment, effective settings, fixture tools, branch policy, evidence semantics and selected storage. Fixed routes require configured and observed serving identities with fallbacks disabled. `openrouter/free` is eligible for routing-policy comparisons only and needs observed routing. |
+| Generated runtime | `prompts`, `serving_identity`, `routing_policy` | Match contract, case set, environment, effective settings, fixture tools, branch policy, evidence semantics and selected storage. This V1 declaration requires configured and observed serving identities for fixed routes with fallbacks disabled. `openrouter/free` is eligible for routing-policy comparisons only and needs observed routing. |
 | Prepared retrieval | `embedder_identity` | Match contract, case set, environment, effective retrieval and reranker settings, corpus and index generation procedure. Verify query/index compatibility for each arm. A changed snapshot needs reviewed label correspondence. |
 | Saved judge | `judge_model`, `judge_settings`, or app `prompts` | Match app controls, rubric for the reported dimension, judge settings and identity unless treated, and reviewed human labels. Judge treatments require identical saved source executions. App treatment judgments bind to their own execution, final delivery and admitted evidence. |
 

@@ -9,9 +9,11 @@ from langchain_core.messages import BaseMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from backend.evaluation.runtime_evaluation import SECRET_KEY_PARTS
+from backend.utils.evaluation_transfer import transfer_policy_active
 
 PRIVATE_REVIEW_MAX_BYTES = 128_000
 _MAX_DIAGNOSTIC_BYTES = 48_000
+_MAX_DIAGNOSTIC_ENVELOPE_BYTES = 80_000
 _MAX_DIAGNOSTIC_EVENTS = 192
 _SECRET = re.compile(r"(?i)\b(?:sk-[a-z0-9_-]{8,}|bearer\s+[a-z0-9._+-]{8,})")
 _SENSITIVE_KEYS = {"reasoning", "thinking", "reasoning_content", "chain_of_thought"}
@@ -164,7 +166,9 @@ class ApplicationReview:
             "events": [],
         }
         self.bytes_left = PRIVATE_REVIEW_MAX_BYTES
+        self.finalized_bytes_left = PRIVATE_REVIEW_MAX_BYTES
         self.diagnostic_bytes_left = _MAX_DIAGNOSTIC_BYTES
+        self.diagnostic_envelope_bytes_left = _MAX_DIAGNOSTIC_ENVELOPE_BYTES
         self.diagnostics = []
         self.diagnostic_event_limit = False
         self.secrets = [
@@ -176,7 +180,9 @@ class ApplicationReview:
             )
         ]
 
-    def field(self, value, *, diagnostic=False):
+    def field(
+        self, value, *, diagnostic=False, finalized=False, diagnostic_envelope=False
+    ):
         if value is None:
             return {"availability": "unavailable"}
         try:
@@ -187,13 +193,19 @@ class ApplicationReview:
             ):
                 return {"availability": "omitted_sensitive"}
             size = len(encoded.encode())
-            remaining = self.diagnostic_bytes_left if diagnostic else self.bytes_left
+            budget = (
+                "diagnostic_envelope_bytes_left"
+                if diagnostic_envelope
+                else "finalized_bytes_left"
+                if finalized
+                else "diagnostic_bytes_left"
+                if diagnostic
+                else "bytes_left"
+            )
+            remaining = getattr(self, budget)
             if size > remaining:
                 return {"availability": "omitted_size_limit"}
-            if diagnostic:
-                self.diagnostic_bytes_left -= size
-            else:
-                self.bytes_left -= size
+            setattr(self, budget, remaining - size)
             return {"availability": "captured", "value": projected}
         except (TypeError, ValueError, RecursionError, AttributeError):
             return {"availability": "unavailable"}
@@ -213,7 +225,7 @@ class ApplicationReview:
             }
         )
 
-    def finish_retrieval(self, *, enabled, snapshot):
+    def finish_retrieval(self, *, enabled, snapshot, separate_budget=False):
         if not enabled:
             self.data["retrieval_diagnostics"] = {"availability": "disabled"}
             return
@@ -223,7 +235,8 @@ class ApplicationReview:
                 "event_limit_reached": self.diagnostic_event_limit,
                 "events": self.diagnostics,
                 "toolwide_records_have_no_query_ordinal": True,
-            }
+            },
+            diagnostic_envelope=separate_budget,
         )
 
     def configure(self, workflow):
@@ -232,6 +245,13 @@ class ApplicationReview:
         except (TypeError, ValueError, AttributeError):
             prompts = models = tools = None
         self.data["effective_prompts"] = self.field(prompts or None)
+        if (
+            transfer_policy_active()
+            and prompts
+            and self.data["effective_prompts"]["availability"] == "omitted_sensitive"
+        ):
+            # A different role's schema can contain a sensitive field name.
+            self.data["effective_analyst_prompt"] = self.field(prompts.get("analyst"))
         self.data["effective_model_settings"] = self.field(models or None)
         self.data["application_tool_definitions"] = self.field(tools or None)
         self.data["role_bindings"] = {

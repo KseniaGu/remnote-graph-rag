@@ -67,6 +67,7 @@ StopReason = Literal[
     "execution_interrupted",
     "unsupported_scripted_branch",
     "provider_capacity_stop",
+    "provider_provenance_stop",
 ]
 
 
@@ -88,6 +89,8 @@ class GeneratedTaskSetup(StrictModel):
     task_ids: list[str] = Field(min_length=1)
     approved_review_turn_ids: list[str] = Field(default_factory=list)
     capture_retrieval_diagnostics: bool | None = None
+    retrieval_diagnostic_turn_ids: list[str] | None = None
+    baseline_controls: dict | None = None
     synthetic_application: bool = False
     comparison_fixture: bool = False
 
@@ -95,6 +98,8 @@ class GeneratedTaskSetup(StrictModel):
     def diagnostic_turn_ids(self) -> list[str]:
         if self.capture_retrieval_diagnostics is False:
             return []
+        if self.retrieval_diagnostic_turn_ids is not None:
+            return sorted(set(self.retrieval_diagnostic_turn_ids))
         return sorted(set(self.approved_review_turn_ids))
 
 
@@ -443,6 +448,17 @@ def run_task_benchmark(
             raise ValueError(
                 "private review approval names a turn outside the selected tasks"
             )
+        if not set(generated_setup.diagnostic_turn_ids) <= set(
+            generated_setup.approved_review_turn_ids
+        ):
+            raise ValueError("retrieval diagnostics require approved review turns")
+        if generated_setup.baseline_controls is not None and (
+            set(generated_setup.approved_review_turn_ids) != selected_turns
+            or suite.branch_policy != GENERATED_BRANCH_POLICY
+        ):
+            raise ValueError(
+                "baseline controls require v5 and private capture of all selected turns"
+            )
         if (
             generated_setup.capture_retrieval_diagnostics
             and not generated_setup.approved_review_turn_ids
@@ -537,6 +553,17 @@ def run_task_benchmark(
                     save()
                     raise EvaluationBudgetUnavailable(
                         "generated run stopped at provider capacity"
+                    )
+                if guard is not None and any(
+                    failure.code
+                    in {"provider_serving_mismatch", "provider_accounting_mismatch"}
+                    for failure in observation.runtime.failures
+                ):
+                    for remaining in task.turns[index + 1 :]:
+                        run.stops[remaining.id] = "provider_provenance_stop"
+                    save()
+                    raise EvaluationBudgetUnavailable(
+                        "generated run stopped at provider provenance or accounting"
                     )
                 save()
                 messages.extend(displayed_messages(observation))
@@ -674,6 +701,19 @@ def _write_generated_comparison_inputs(output, suite, run, summary, setup):
                     except AnalystCaptureUnavailable as exc:
                         reference["reason"] = str(exc)
                 runtime["provenance"]["application_judge_evidence"] = reference
+                if setup.baseline_controls is not None:
+                    review = observation.private_review or {}
+                    runtime["provenance"]["delivery_evidence_status"] = {
+                        "analyst_input": reference["availability"],
+                        "admitted_response": review.get("admitted_evidence", {}).get(
+                            "availability", "unavailable"
+                        ),
+                        "graph": review.get("rendered_artifacts", {}).get(
+                            "availability", "unavailable"
+                        )
+                        if observation.artifact
+                        else "not_applicable",
+                    }
             records.write(json.dumps(runtime, ensure_ascii=False) + "\n")
             cases.write(
                 json.dumps(
@@ -706,25 +746,31 @@ def _write_generated_comparison_inputs(output, suite, run, summary, setup):
             "task_ids",
             "approved_review_turn_ids",
             "capture_retrieval_diagnostics",
+            "retrieval_diagnostic_turn_ids",
+            "baseline_controls",
             "synthetic_application",
             "comparison_fixture",
         }
     )
+    selected_tasks = [task for task in suite.tasks if task.id in setup.task_ids]
+    planned_turns = [turn.id for task in selected_tasks for turn in task.turns]
     controls.update(
         branch_policy=policy,
         offered_concurrency=1,
-        case_set=content_sha256(
-            [
-                turn.id
-                for task in suite.tasks
-                if task.id in setup.task_ids
-                for turn in task.turns
-            ]
-        ),
+        case_set=content_sha256(planned_turns),
     )
     diagnostic_turn_ids = setup.diagnostic_turn_ids
     controls["retrieval_diagnostics"] = content_sha256(diagnostic_turn_ids)
     return {
+        **(
+            {
+                "baseline_controls": setup.baseline_controls,
+                "planned_task_ids": [task.id for task in selected_tasks],
+                "planned_turn_ids": planned_turns,
+            }
+            if setup.baseline_controls is not None
+            else {}
+        ),
         "scenario_contract_sha256": run.contract_sha256,
         "comparison_plan_sha256": setup.comparison_plan_sha256,
         "comparison_controls": controls,

@@ -31,7 +31,46 @@ async def measure_fixed_client_stream(
             if block.get("type") == "text"
         )
 
-    return await measure_model_stream(lambda: client.astream(prompt), visible_text=text)
+    from backend.utils.chat_limits import (
+        EvaluationBudgetUnavailable,
+        current_evaluation_budget,
+    )
+
+    budget = current_evaluation_budget()
+    if budget is None:
+        return await measure_model_stream(
+            lambda: client.astream(prompt), visible_text=text
+        )
+
+    from backend.evaluation.runtime_live import (
+        _observe_openrouter_stream,
+        _raise_capacity_stop,
+    )
+
+    transport = client.client.sdk_configuration.async_client
+    if not any(transport is asynchronous for _, asynchronous in budget._clients):
+        raise EvaluationBudgetUnavailable(
+            "stream probe requires a registered guarded client"
+        )
+
+    async def observe(response):
+        if (
+            response.status_code == 200
+            and "text/event-stream" in response.headers.get("content-type", "").lower()
+        ):
+            _observe_openrouter_stream(response, None, {}, stop_on_capacity=True)
+
+    hooks = transport.event_hooks["response"]
+    hooks.append(observe)
+    try:
+        return await measure_model_stream(
+            lambda: client.astream(prompt), visible_text=text
+        )
+    except Exception as exc:
+        _raise_capacity_stop(exc)
+        raise
+    finally:
+        hooks.remove(observe)
 
 
 async def measure_model_stream(

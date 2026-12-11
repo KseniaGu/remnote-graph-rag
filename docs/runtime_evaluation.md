@@ -91,6 +91,69 @@ and a positive `--max-web-attempts`. A selection that requires
 ceilings and positive ceilings without opt-in are rejected. A zero ceiling
 keeps web access disabled and is valid for selections without required web use.
 
+### Full learner baseline quota
+
+The dedicated WP3D launcher uses the guarded Reflex collector for one v5
+application arm of 12 tasks and 20 planned submits. The limit is six provider
+attempts per submit, including one eligible workflow retry, and 120 attempts
+per application run. The web fixture is local and the arm permits zero remote
+search or judge calls.
+
+The launcher accepts reviewed local observations of OpenRouter's
+`data.free_model_daily_requests` fields. It binds the key, pool, fixed model
+and upstream to one grant and holds the canonical ledger lock through the
+whole arm. The launcher can apply up to two newer same-UTC-day observations
+between submits. It keeps the stricter ceiling and counts all ledger
+reservations against refresh capacity when the upstream observation cannot
+prove which ones it reflects. Every accepted refresh is recorded in the
+same atomic ledger update. An exhausted or stale guard, clock error, HTTP 429,
+SSE error code 429, positive serving contradiction or uncertain reconciliation
+interrupts the run.
+The saved prefix and provider reservation counts remain available offline.
+
+An approved same-day option binds **daily_batch_limit = 360** in the
+reviewed plan and each one-use application grant. Each run still permits
+120 reservations. When both omit the daily field, the legacy 120 daily
+ceiling applies. Each fresh launch requires room for all 120 after daily
+reservations, the retained ledger ceiling, fresh free-request headroom and
+the demo reserve. The receipt shows the approved limits, effective daily
+ceiling before and after, and cumulative and per-run reservation counts.
+
+The opt-in `python -m scripts.wp3d_quota_metadata` operator supplies the
+initial observation and up to two scheduled updates using a separately
+approved metadata-only grant. It pins one HTTPS GET endpoint and the exact
+key/pool/reset evidence, durably claims each approved read, and publishes
+owner-only files into the existing slots on success. The application worker makes zero quota metadata requests. The
+guarded JSON/SSE observer interrupts the submit when positively observed
+serving identity contradicts the reviewed route or an explicitly pinned
+deployment. It records the contradiction and preserves prior checkpoints and
+reserved or uncertain attempts. The WP3D V2 manifest policy
+`serving_evidence_policy: fixed_route_v1` requires verified outgoing role,
+model, upstream, disabled fallback and applicable parameter enforcement. Report
+available response model, provider and fingerprint coverage separately and allow
+missing hosted metadata on otherwise eligible pairs. Withhold affected deltas
+for positive contradictions, incompatible known deployment fingerprints or
+unreconciled dispatches. Unmarked V2 and historical strict comparison paths
+retain their original requirements.
+
+Hosted WP3D application grants also bind a private versioned **transfer policy**
+digest. The evaluation-only substitutions mask approved exact values before
+retrieval context and evidence capture and preserve the prepared ranks, IDs,
+and original assets. The outgoing request hook stops if an excluded value
+survives. Exact retrospective Analyst evidence is derived from the admitted
+sanitized tool result and model-start input. Raw local diagnostics keep their
+existing private boundary. New paired V2 arms must hold the policy digest
+and capture boundary fixed.
+
+
+The RetNet and Medusa web fixture retains its versioned text. A successful
+qualified Researcher call must carry the complete approved result before
+the generated evaluator assigns its canonical evidence ID and excerpt.
+Capture of a fixture result and evidence admitted to a delivered response
+are recorded independently. The v3 scripted and archived v4 contracts
+remain readable under their original identities.
+[Full baseline command and receipt](full_evaluation_report_runbook.md#full-wp3d-learner-baseline)
+
 ## Regenerate the runtime scenario review
 
 Run this standard-library recipe from the repository root after editing
@@ -322,7 +385,12 @@ effective settings and storage manifests. Retrieval adds the selected benchmark 
 manifest identity and verified embedder content identity to its fingerprint.
 Historical retrieval deltas require matching embedder identities. A declared
 comparison can evaluate a verified embedder change or supported runtime and
-judge treatments under matched controls. [Comparison and private review procedure](full_evaluation_report_runbook.md#declare-a-controlled-comparison)
+judge treatments under matched controls. The V2 declaration accepts an immutable
+full baseline and a candidate with a predeclared whole-task subset under one
+workflow-code or retrieval-configuration treatment. A prepared V2
+same-index comparison pins loaded bytes and the query encoder, and preserves
+label and timing availability independently.
+[Comparison and private review procedure](full_evaluation_report_runbook.md#declare-a-controlled-comparison)
 Runtime judge compatibility and lookup still use their existing fingerprint
 rules. Git revisions are provenance. Historical runs retain their original
 fingerprints and may lack explicit snapshot or contract fields.
@@ -453,6 +521,14 @@ the optional graph-usefulness judge. It is not folded into Analyst Context
 Precision.
 
 ## Optional semantic judges
+
+The retrospective WP3D hosted pilot is a saved-response path at
+`python -m backend.evaluation.semantic_pilot`. It admits the ten pinned Trial 2
+requests and at most two verifiers derived from accepted extractions and their
+original saved evidence. The fixed Qwen 3.8 27B route requires a separate
+owner-approved transfer and current wire, privacy, quota and billing evidence.
+It preserves native verdicts and records raw grades, withheld reasons and owner
+adjudication separately. [Pilot worksheet](work_packages/wp3d_semantic_pilot_worksheet.md)
 
 
 Semantic judges are non-gating and require explicit provider confirmation.

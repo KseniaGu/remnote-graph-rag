@@ -10,12 +10,15 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import platform
 import re
 import sys
+import tarfile
 import time
 from collections import Counter, deque
 from dataclasses import asdict
 from datetime import UTC, datetime
+from importlib.metadata import distributions
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -372,7 +375,18 @@ def make_search_settings(args: argparse.Namespace) -> KnowledgeGraphSearchSettin
     )
 
 
-def load_indexer(args: argparse.Namespace) -> tuple[KnowledgeGraphIndexer, Path]:
+PREPARED_SETUP_V2 = "evaluation-prepared-retrieval-setup-v2"
+PREPARED_ENCODER_OPTIONS = {
+    "device": "cpu",
+    "trust_remote_code": True,
+    "embed_batch_size": 5,
+    "local_files_only": True,
+}
+
+
+def load_indexer(
+    args: argparse.Namespace, *, verified_encoder=False
+) -> tuple[KnowledgeGraphIndexer, Path]:
     from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 
     from backend.configs.storage import LocalStorageSettings, StorageSettings
@@ -399,13 +413,11 @@ def load_indexer(args: argparse.Namespace) -> tuple[KnowledgeGraphIndexer, Path]
         vector_storage=local_storage,
         property_graph_storage=local_storage,
     )
+    embedder_options = dict(PREPARED_ENCODER_OPTIONS)
+    if not verified_encoder:
+        embedder_options.pop("device")
     if args.analyst_variant == "source_vector_only":
-        embedder = HuggingFaceEmbedding(
-            str(embedder_path),
-            trust_remote_code=True,
-            embed_batch_size=5,
-            local_files_only=True,
-        )
+        embedder = HuggingFaceEmbedding(str(embedder_path), **embedder_options)
         from llama_index.core.storage.docstore import SimpleDocumentStore
         from llama_index.core.vector_stores import SimpleVectorStore
 
@@ -425,12 +437,7 @@ def load_indexer(args: argparse.Namespace) -> tuple[KnowledgeGraphIndexer, Path]
             kg_search_settings=make_search_settings(args),
         ), embedder_path
     kg_storage = KnowledgeGraphStorage(path_settings, storage_settings)
-    embedder = HuggingFaceEmbedding(
-        str(embedder_path),
-        trust_remote_code=True,
-        embed_batch_size=5,
-        local_files_only=True,
-    )
+    embedder = HuggingFaceEmbedding(str(embedder_path), **embedder_options)
     indexer = KnowledgeGraphIndexer(
         kg_storage.storage_context,
         path_settings,
@@ -548,6 +555,161 @@ def declared_retrieval_setup(
                 and label_review.get("storage_manifest_sha256") == verified_snapshots
             ),
         },
+    }
+
+
+def _file_sha256(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def prepared_snapshot_assets(storage_dir):
+    """Identify persisted storage bytes and the reference sidecars this runner reads."""
+    storage_dir = storage_dir.expanduser().resolve()
+    snapshot = storage_snapshot_identity(storage_dir)
+    if not snapshot or any(
+        not (storage_dir / name).is_file()
+        for name in ("docstore.json", "default__vector_store.json")
+    ):
+        raise ValueError("prepared snapshot bytes are unavailable")
+    postprocess = resolve_postprocess_dir(storage_dir)
+    sidecars = (
+        {}
+        if postprocess is None
+        else {
+            name: _file_sha256(postprocess / name)
+            for name in (
+                "llm_concept_registry.jsonl",
+                "llm_graph_projection_preview.jsonl",
+                "llm_postprocess_decisions.jsonl",
+            )
+            if (postprocess / name).is_file()
+        }
+    )
+    return {
+        "manifest_sha256": sorted(
+            item.rpartition("@sha256:")[2] for item in snapshot.split("; ")
+        ),
+        "assets_sha256": content_sha256(
+            {
+                "storage": {
+                    path.name: _file_sha256(path) for path in storage_dir.glob("*.json")
+                },
+                "sidecars": sidecars,
+            }
+        ),
+        "index_build_attestation": "unavailable",
+    }
+
+
+def prepared_workflow_identity(archive_path):
+    """Bind the selected code and lock to the archive from which the runner executes."""
+    runtime_files = [
+        path.relative_to(ROOT_DIR)
+        for folder in ("configs", "knowledge_graph", "utils", "workflows")
+        for path in (ROOT_DIR / "backend" / folder).rglob("*.py")
+    ] + [
+        Path("backend/evaluation/retrieval_benchmark.py"),
+        Path("scripts/evaluate_retrieval_pipeline.py"),
+    ]
+    with tarfile.open(archive_path) as archive:
+        digests = {}
+        for path in [*runtime_files, Path("uv.lock")]:
+            member = archive.getmember(path.as_posix())
+            if not member.isfile():
+                raise ValueError("prepared source archive member is not a file")
+            with archive.extractfile(member) as file:
+                archived = hashlib.file_digest(file, "sha256").hexdigest()
+            if archived != _file_sha256(ROOT_DIR / path):
+                raise ValueError("prepared source differs from the archived runtime")
+            digests[path.as_posix()] = archived
+    return {
+        "lock_sha256": digests.pop("uv.lock"),
+        "runtime_sha256": content_sha256(digests),
+        "source_archive_sha256": _file_sha256(archive_path),
+    }
+
+
+def prepared_comparison_setup(
+    setup, args, indexer, snapshot, embedder, cases, contract
+):
+    """Verify same-snapshot retrieval controls before running any measured case."""
+    if setup.get("cache_state") not in {"cold", "warm"}:
+        raise ValueError("prepared comparison needs an observed cache state")
+    plan = setup.get("plan_sha256")
+    if plan is not None and (
+        not isinstance(plan, str) or not re.fullmatch(r"[0-9a-f]{64}", plan)
+    ):
+        raise ValueError("prepared candidate requires a valid plan digest")
+    if (
+        not embedder
+        or setup.get("snapshot_assets") != snapshot
+        or setup.get("embedder") != embedder | {"parameters": PREPARED_ENCODER_OPTIONS}
+    ):
+        raise ValueError(
+            "prepared comparison cannot verify the snapshot or query encoder"
+        )
+    workflow = prepared_workflow_identity(Path(setup["source_archive"]).expanduser())
+    environment = content_sha256(
+        {
+            "python": sys.version,
+            "machine": platform.machine(),
+            "dependencies": sorted(
+                (item.metadata["Name"], item.version) for item in distributions()
+            ),
+        }
+    )
+    reranker = indexer.kg_search_settings.analyst_reranker_mode
+    reranker_settings = summarize_reranker_settings()
+    if reranker != "disabled":
+        model = local_embedder_identity(
+            Path(reranker_settings["model_path"]).expanduser()
+        )
+        if reranker != "sentence_transformers" or not model:
+            raise ValueError("prepared comparison requires a verified local reranker")
+        reranker_settings["model_path"] = model
+    retrieval = {
+        "sha256": content_sha256(
+            [indexer.kg_search_settings.model_dump(mode="json"), reranker_settings]
+        ),
+        "analyst_variant": resolve_benchmark_variant(args, indexer, "analyst"),
+        "visualizer_variant": resolve_benchmark_variant(args, indexer, "visualizer"),
+        "reranker": reranker,
+    }
+    full = [[case.mode, case.id] for case in load_benchmark_cases(args.benchmark_file)]
+    selected = [[case.mode, case.id] for case in cases]
+    if not selected or (not plan and selected != full):
+        raise ValueError("prepared comparison baseline requires the full benchmark")
+    label_binding = {
+        "status": "reviewed",
+        "benchmark_sha256": contract,
+        "storage_manifest_sha256": snapshot["manifest_sha256"],
+        "assets_sha256": snapshot["assets_sha256"],
+    }
+    verified_labels = setup.get("label_review") == label_binding
+    return {
+        "comparison_plan_sha256": plan,
+        "baseline_controls": {
+            "workflow_code": workflow,
+            "retrieval_configuration": retrieval,
+            "embedder": setup["embedder"],
+            "snapshot_assets": snapshot,
+            "capture_contract": content_sha256(
+                ["prepared_retrieval_call", "retrieval-benchmark-v1"]
+            ),
+        },
+        "comparison_controls": {
+            "environment": environment,
+            "case_set": content_sha256(selected),
+            "cache_state": setup["cache_state"],
+            "offered_concurrency": 1,
+            "timing_boundary": "prepared_retrieval_call",
+            "verified_storage_manifest_sha256": snapshot["manifest_sha256"],
+            "label_snapshot_verified": verified_labels,
+        },
+        "full_prepared_cases": full,
+        "planned_prepared_cases": selected,
+        "snapshot_label_binding": label_binding if verified_labels else None,
     }
 
 
@@ -1423,6 +1585,11 @@ def main(argv: list[str] | None = None) -> int:
         "analyst_reranker_mode": args.analyst_reranker_mode,
     }
     try:
+        prepared_setup = None
+        if args.comparison_setup:
+            setup = json.loads(args.comparison_setup.read_bytes())
+            if setup.get("schema_version") == PREPARED_SETUP_V2:
+                prepared_setup = setup
         if args.validate_references_only and args.output_dir is None:
             output_dir = args.evaluation_root / "validation" / timestamp_id()
             output_dir.mkdir(parents=True, exist_ok=False)
@@ -1440,6 +1607,7 @@ def main(argv: list[str] | None = None) -> int:
         benchmark_cases: list[Any] | None = None
         benchmark_catalog: EvidenceCatalog | None = None
         reference_report: ReferenceValidationReport | None = None
+        prepared_assets = prepared_encoder = None
         if not args.debug_default_queries:
             retrieval_inputs["storage_snapshot"] = storage_snapshot_identity(
                 args.storage_dir
@@ -1447,6 +1615,20 @@ def main(argv: list[str] | None = None) -> int:
             retrieval_inputs["benchmark_contract_sha256"] = hashlib.sha256(
                 args.benchmark_file.read_bytes()
             ).hexdigest()
+            if prepared_setup is not None:
+                prepared_assets = prepared_snapshot_assets(args.storage_dir)
+                prepared_encoder = local_embedder_identity(
+                    resolve_embedder_path(args.embedder_model_path)
+                )
+                if (
+                    not prepared_encoder
+                    or prepared_setup.get("snapshot_assets") != prepared_assets
+                    or prepared_setup.get("embedder")
+                    != prepared_encoder | {"parameters": PREPARED_ENCODER_OPTIONS}
+                ):
+                    raise ValueError(
+                        "prepared comparison cannot verify the snapshot or query encoder"
+                    )
             benchmark_cases, benchmark_catalog, reference_report = (
                 validate_benchmark_inputs(args, output_dir)
             )
@@ -1466,7 +1648,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
         print(f"Loading local storage from: {args.storage_dir}")
-        indexer, embedder_path = load_indexer(args)
+        if prepared_setup is None:
+            indexer, embedder_path = load_indexer(args)
+        else:
+            indexer, embedder_path = load_indexer(args, verified_encoder=True)
         print(f"Using embedder: {embedder_path}")
 
         if not args.debug_default_queries:
@@ -1479,18 +1664,29 @@ def main(argv: list[str] | None = None) -> int:
                     raise ValueError(
                         "comparison setup requires verified benchmark references"
                     )
-                comparison = declared_retrieval_setup(
-                    args.comparison_setup,
-                    args.storage_dir,
-                    retrieval_inputs["storage_snapshot"],
-                    retrieval_inputs["embedder_identity"],
-                    summarize_search_settings(indexer.kg_search_settings)
-                    | {
-                        "reranker_settings": summarize_reranker_settings(),
-                    },
-                    benchmark_cases,
-                    retrieval_inputs["benchmark_contract_sha256"],
-                )
+                if prepared_setup is None:
+                    comparison = declared_retrieval_setup(
+                        args.comparison_setup,
+                        args.storage_dir,
+                        retrieval_inputs["storage_snapshot"],
+                        retrieval_inputs["embedder_identity"],
+                        summarize_search_settings(indexer.kg_search_settings)
+                        | {"reranker_settings": summarize_reranker_settings()},
+                        benchmark_cases,
+                        retrieval_inputs["benchmark_contract_sha256"],
+                    )
+                else:
+                    if retrieval_inputs["embedder_identity"] != prepared_encoder:
+                        raise ValueError("query encoder changed during index loading")
+                    comparison = prepared_comparison_setup(
+                        prepared_setup,
+                        args,
+                        indexer,
+                        prepared_assets,
+                        prepared_encoder,
+                        benchmark_cases,
+                        retrieval_inputs["benchmark_contract_sha256"],
+                    )
             results, metadata = run_benchmark(
                 indexer,
                 args,
@@ -1508,6 +1704,15 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 raise ValueError("selected storage manifests changed during retrieval")
             if args.comparison_setup:
+                if prepared_setup is not None and (
+                    prepared_snapshot_assets(args.storage_dir) != prepared_assets
+                    or local_embedder_identity(embedder_path) != prepared_encoder
+                    or _file_sha256(args.benchmark_file)
+                    != retrieval_inputs["benchmark_contract_sha256"]
+                ):
+                    raise ValueError(
+                        "prepared asset or benchmark bytes changed during retrieval"
+                    )
                 comparison["artifact_sha256"] = {
                     name: hashlib.sha256((output_dir / name).read_bytes()).hexdigest()
                     for name in ("case_results.jsonl", "actual_evidence.jsonl")

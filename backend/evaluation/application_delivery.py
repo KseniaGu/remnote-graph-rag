@@ -10,6 +10,7 @@ from time import monotonic
 
 from backend.configs.search import KnowledgeGraphSearchSettings
 from backend.evaluation.evaluation_reporting import (
+    FIXED_ROUTE_EVIDENCE_POLICY,
     content_sha256,
     storage_snapshot_identity,
 )
@@ -27,10 +28,12 @@ from backend.evaluation.runtime_evaluation import (
     RuntimeScenario,
 )
 from backend.evaluation.runtime_live import (
+    ProviderServingMismatch,
     _capture_openrouter_wire_usage,
     _evaluation_retry_guard,
     _raise_capacity_stop,
     record_live_events,
+    serving_attempt_rows,
 )
 from backend.evaluation.task_benchmark import GeneratedTaskSetup, run_task_benchmark
 from backend.utils.chat_limits import (
@@ -41,6 +44,11 @@ from backend.utils.chat_limits import (
 )
 from backend.utils.chat_observations import capture_submit_observations
 from backend.utils.chat_tracing import without_automatic_tracing
+from backend.utils.evaluation_transfer import (
+    bind_transfer_policy,
+    redact,
+    transfer_policy_active,
+)
 from backend.utils.session_memory import summarize_older_messages
 from backend.workflows.agents.retrieval_diagnostics import (
     capture_retrieval_review,
@@ -65,6 +73,31 @@ class _EpisodeMemory:
     snapshot = None
 
     def replace_snapshot(self, snapshot):
+        if transfer_policy_active():
+            snapshot = snapshot.model_copy(
+                update={
+                    "messages": [
+                        message.model_copy(update={"content": redact(message.content)})
+                        for message in snapshot.messages
+                    ],
+                    "artifacts": [
+                        artifact.model_copy(
+                            update={
+                                "nodes": [
+                                    node.model_copy(
+                                        update={
+                                            "label": redact(node.label),
+                                            "description": redact(node.description),
+                                        }
+                                    )
+                                    for node in artifact.nodes
+                                ],
+                            }
+                        )
+                        for artifact in snapshot.artifacts
+                    ],
+                }
+            )
         self.snapshot = snapshot
 
     def get(self, session_id, *, require_available=False):
@@ -174,6 +207,7 @@ class _WorkflowObservation:
             started=self.started,
             event_clock=lambda: timestamp,
             serving_by_id=serving,
+            capture_web_result=getattr(wrapper, "_capture_web_result", None),
         )
         record.usage.latency_seconds = measurement["offsets"]["terminal_delivery"]
         record.provenance.update(
@@ -201,14 +235,22 @@ def prepare_guarded_reflex_workflow(
     path_settings,
     storage_settings,
     indexer,
-    web_fixture,
-    web_fixture_sha256: str,
+    web_fixture=None,
+    web_fixture_sha256: str | None = None,
 ) -> ReflexLearnerWorkflow:
     """Build the normal learner nodes and guarded clients around reviewed local tools."""
     from langgraph.checkpoint.memory import MemorySaver
 
+    from backend.evaluation.task_web_fixture import (
+        PUBLIC_WEB_FIXTURE_SHA256,
+        capture_public_web_result,
+        public_reference_web_fixture,
+    )
     from backend.workflows.learner import LearnerWorkflow
 
+    if web_fixture is None and web_fixture_sha256 is None:
+        web_fixture = public_reference_web_fixture
+        web_fixture_sha256 = PUBLIC_WEB_FIXTURE_SHA256
     guard = current_evaluation_budget()
     if (
         not isinstance(guard, EvaluationGuard)
@@ -217,6 +259,7 @@ def prepare_guarded_reflex_workflow(
         or limits.settings.shared_quotas_enabled
         or getattr(web_fixture, "name", None) != "deep_web_research"
         or indexer.kg_search_settings.analyst_reranker_mode == "ollama_llm_rerank"
+        or not isinstance(web_fixture_sha256, str)
         or len(web_fixture_sha256) != 64
         or any(char not in "0123456789abcdef" for char in web_fixture_sha256)
         or indexer.path_settings.local_storage_dir != path_settings.local_storage_dir
@@ -239,10 +282,15 @@ def prepare_guarded_reflex_workflow(
     wrapper._graph = learner.workflow.compile(checkpointer=MemorySaver())
     wrapper._evaluation_guard = guard
     wrapper._web_fixture_sha256 = web_fixture_sha256
+    if (
+        web_fixture is public_reference_web_fixture
+        and web_fixture_sha256 == PUBLIC_WEB_FIXTURE_SHA256
+    ):
+        wrapper._capture_web_result = capture_public_web_result
     return wrapper
 
 
-def prepared_application_controls(wrapper) -> dict:
+def prepared_application_controls(wrapper, *, split_settings=False) -> dict:
     """Compute controls from the loaded workflow and the selected local snapshot."""
     learner = wrapper._workflow
     prompts, models, tools = effective_role_configuration(learner)
@@ -265,26 +313,37 @@ def prepared_application_controls(wrapper) -> dict:
         raise EvaluationBudgetUnavailable(
             "prepared application storage manifests are unavailable"
         )
-    return {
+    search = learner.knowledge_graph_indexer.kg_search_settings
+    retrieval = search.model_dump(mode="json")
+    admission = learner.chat_limits_settings.model_dump(
+        mode="json", exclude={"state_collection_name", "usage_collection_name"}
+    )
+    model_admission = {
+        "model_parameters": parameters,
+        "admission_and_limits": admission,
+    }
+    controls = {
         "storage_snapshot": snapshot,
         "verified_storage_manifest_sha256": sorted(
             item.rpartition("@sha256:")[2] for item in snapshot.split("; ")
         ),
         "prompts": content_sha256(prompts),
-        "settings": content_sha256(
-            {
-                "model_parameters": parameters,
-                "retrieval": learner.knowledge_graph_indexer.kg_search_settings.model_dump(
-                    mode="json"
-                ),
-                "admission_and_limits": learner.chat_limits_settings.model_dump(
-                    mode="json",
-                    exclude={"state_collection_name", "usage_collection_name"},
-                ),
-            }
-        ),
+        "settings": content_sha256(model_admission | {"retrieval": retrieval}),
         "tools": content_sha256([wrapper._web_fixture_sha256, tools]),
     }
+    if split_settings:
+        controls.update(
+            model_admission=content_sha256(model_admission),
+            retrieval_configuration={
+                "sha256": content_sha256(retrieval),
+                "analyst_variant": search.analyst_retrieval_mode,
+                "visualizer_variant": search.visualizer_retrieval_mode,
+                "reranker": "inactive"
+                if search.analyst_retrieval_mode == "legacy_vector_context"
+                else search.analyst_reranker_mode,
+            },
+        )
+    return controls
 
 
 def run_reflex_task_benchmark(
@@ -298,6 +357,8 @@ def run_reflex_task_benchmark(
     authorized: bool = False,
     private_scratch: Path | None = None,
     suite=None,
+    before_submit: Callable[[Submission], None] | None = None,
+    transfer_policy=None,
 ) -> dict:
     """Use one guarded workflow, real submits, and isolated in-process session memory.
 
@@ -325,6 +386,20 @@ def run_reflex_task_benchmark(
     session_id = None
     document_lookup = get_document
     diagnostic_turn_ids = setup.diagnostic_turn_ids
+    baseline_capture = setup.baseline_controls is not None
+    approved_serving = (
+        setup.baseline_controls.get("role_serving", {}) if baseline_capture else None
+    )
+    fixed_route = baseline_capture and (
+        setup.baseline_controls.get("serving_evidence_policy")
+        == FIXED_ROUTE_EVIDENCE_POLICY
+    )
+
+    expected_policy = (setup.baseline_controls or {}).get("transfer_policy_sha256")
+    if expected_policy != (
+        transfer_policy.sha256 if transfer_policy is not None else None
+    ) or (transfer_policy is not None and not fixed_route):
+        raise EvaluationBudgetUnavailable("prepared evaluation transfer policy differs")
 
     async def submit(expected: Submission) -> Observation:
         nonlocal wrapper, state, memory, session_id, document_lookup
@@ -345,7 +420,16 @@ def run_reflex_task_benchmark(
                     "generated collection requires clients and retrieval settings prepared under its own active guard"
                 )
             if not setup.synthetic_application:
-                actual_controls = prepared_application_controls(wrapper)
+                actual_controls = prepared_application_controls(
+                    wrapper, split_settings=baseline_capture
+                )
+                if baseline_capture and any(
+                    actual_controls.pop(key) != setup.baseline_controls.get(key)
+                    for key in ("model_admission", "retrieval_configuration")
+                ):
+                    raise EvaluationBudgetUnavailable(
+                        "baseline retrieval or admission settings differ"
+                    )
                 if setup.storage_backend != "local" or any(
                     getattr(setup, field) != value
                     for field, value in actual_controls.items()
@@ -373,24 +457,33 @@ def run_reflex_task_benchmark(
         )
         if private_review is not None:
             private_review.configure(wrapper._workflow)
+        prior_delivery = memory.snapshot if baseline_capture else None
         capture_diagnostics = expected.turn_id in diagnostic_turn_ids
         observer = _WorkflowObservation(expected, private_review)
         services = _SubmitServices(wrapper, limits, memory, document_lookup, observer)
         serving = {}
+        wire_attempts = [] if baseline_capture else None
         with (
             without_automatic_tracing(),
             capture_retrieval_review(
                 private_review.observe_retrieval if capture_diagnostics else None
             ),
             capture_submit_observations() as observations,
-            _capture_openrouter_wire_usage(wrapper, serving_by_id=serving) as wire,
+            _capture_openrouter_wire_usage(
+                wrapper,
+                serving_by_id=serving,
+                attempt_observations=wire_attempts,
+                approved_serving=approved_serving,
+                fixed_route=fixed_route,
+                transfer_policy=transfer_policy,
+            ) as wire,
         ):
             await state._process_message(
                 expected.input.user_message, submit_services=services
             )
         if isinstance(
             observer.error, (EvaluationBudgetExceeded, EvaluationBudgetUnavailable)
-        ):
+        ) and not isinstance(observer.error, ProviderServingMismatch):
             raise observer.error
         if len(observations) != 1 or observations[0].get("outcome") is None:
             raise EvaluationBudgetUnavailable(
@@ -400,6 +493,36 @@ def run_reflex_task_benchmark(
         record = await observer.runtime(
             wrapper, retrieval_settings, wire, serving, measurement
         )
+        if baseline_capture:
+            attempts = serving_attempt_rows(
+                wire_attempts,
+                serving,
+                record.usage.provider_attempts,
+                approved_serving=approved_serving,
+                fixed_route=fixed_route,
+            )
+            record.provenance["serving_attempts"] = attempts
+            if len(wire_attempts) != record.usage.provider_attempts:
+                record.failures.append(
+                    FailureObservation(
+                        code="provider_accounting_mismatch", node="workflow"
+                    )
+                )
+            if any(
+                attempt.get("availability") == "serving_contradiction"
+                or attempt["configured_sha256"] is None
+                or attempt["configured_sha256"]
+                != approved_serving.get(attempt["role"], {}).get("configured_sha256")
+                for attempt in attempts
+            ):
+                record.failures.append(
+                    FailureObservation(
+                        code="provider_serving_mismatch", node="workflow"
+                    )
+                )
+            record.provenance["retrieval_capture_mode"] = (
+                "detailed" if capture_diagnostics else "ordinary"
+            )
         actual = expected.model_copy(
             update={
                 "presentation_turn_id": observer.context.turn_id,
@@ -495,18 +618,41 @@ def run_reflex_task_benchmark(
         review = None
         if private_review is not None:
             review = private_review.data
+
+            def finalized(value):
+                return private_review.field(value, finalized=baseline_capture)
+
             review.update(
-                submission=private_review.field(actual.model_dump(mode="json")),
-                admitted_evidence=private_review.field(observer.admitted),
-                rendered_responses=private_review.field(
+                submission=finalized(actual.model_dump(mode="json")),
+                admitted_evidence=finalized(observer.admitted),
+                rendered_responses=finalized(
                     [item.model_dump(mode="json") for item in responses]
                 ),
-                rendered_artifacts=private_review.field(
+                rendered_artifacts=finalized(
                     [item.model_dump(mode="json") for item in artifacts]
                 ),
             )
+            if baseline_capture:
+                review["prior_delivered_history"] = finalized(
+                    {
+                        "messages": [
+                            item.model_dump(mode="json")
+                            for item in prior_delivery.messages
+                        ]
+                        if prior_delivery
+                        else [],
+                        "artifacts": [
+                            item.model_dump(mode="json")
+                            for item in prior_delivery.artifacts
+                        ]
+                        if prior_delivery
+                        else [],
+                    }
+                )
             private_review.finish_retrieval(
-                enabled=capture_diagnostics, snapshot=setup.storage_snapshot
+                enabled=capture_diagnostics,
+                snapshot=setup.storage_snapshot,
+                separate_budget=baseline_capture,
             )
         return Observation(
             submission=actual,
@@ -523,16 +669,24 @@ def run_reflex_task_benchmark(
             private_review=review,
         )
 
-    with asyncio.Runner() as runner, _evaluation_retry_guard():
+    with (
+        bind_transfer_policy(transfer_policy),
+        asyncio.Runner() as runner,
+        _evaluation_retry_guard(),
+    ):
+
+        def execute(_suite, _turn, submit_input):
+            if before_submit is not None:
+                before_submit(submit_input)
+            return runner.run(submit(submit_input))
+
         try:
             return run_task_benchmark(
                 output,
                 suite=suite,
                 generated_setup=setup,
                 private_scratch=private_scratch,
-                execute=lambda _suite, _turn, submit_input: runner.run(
-                    submit(submit_input)
-                ),
+                execute=execute,
             )
         finally:
             runner.run(guard._close_clients())

@@ -258,6 +258,14 @@ class RuntimeScenario(StrictModel):
         return self
 
 
+class WebFixtureResult(StrictModel):
+    """Identifies a versioned fixture and its complete observed result body."""
+
+    version: str = Field(min_length=1)
+    fixture_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    body_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class EvidenceObservation(StrictModel):
     evidence_id: str
     kind: Literal["local_chunk", "local_relation", "web_result", "tool_output"]
@@ -267,6 +275,9 @@ class EvidenceObservation(StrictModel):
     title: str = ""
     source_path: str = ""
     excerpt: str = ""
+    fixture_result: WebFixtureResult | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class FaithfulnessClaim(StrictModel):

@@ -1,0 +1,1034 @@
+"""Launch the single reviewed WP3D generated arm or preview its settings offline."""
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import resource
+import signal
+import stat
+import sys
+import tarfile
+from contextlib import ExitStack
+from datetime import UTC, datetime, timedelta
+from importlib.metadata import distributions
+from pathlib import Path
+from time import monotonic
+from types import SimpleNamespace
+
+from backend.evaluation.evaluation_reporting import (
+    FIXED_ROUTE_EVIDENCE_POLICY,
+    content_sha256,
+    storage_snapshot_identity,
+)
+from backend.evaluation.request_guard import EvaluationGuard, EvaluationGuardUnavailable
+from backend.utils.evaluation_transfer import TransferPolicy
+
+BASE = "cfa1d29c97efbbbacd241d58fde73bc45205951d"
+MODEL = "nvidia/nemotron-3.5-super-vl:free"
+UPSTREAM = "nvidia"
+ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+QUOTA_SOURCE = "https://openrouter.ai/api/v1/key#.data.free_model_daily_requests"
+ATTEMPTS = 120
+SAME_DAY_ATTEMPTS = 360
+TURN_WINDOW = 185
+GRACE_SECONDS = 15
+SCRATCH_BYTES = 1 << 30
+AS_BYTES = 5 << 30
+CAPS = {
+    "application_attempts": ATTEMPTS,
+    "max_turn_attempts": 6,
+    "max_turn_logical_calls": 5,
+    "max_turn_retries": 1,
+    "offered_concurrency": 1,
+    "remote_web": 0,
+    "judge": 0,
+    "workflow_seconds": 180,
+    "lease_seconds": 240,
+    "request_seconds": 120,
+    "max_application_seconds": 1800,
+    "grace_seconds": GRACE_SECONDS,
+    "max_refreshes": 2,
+    "cpus": 2,
+    "address_space_bytes": AS_BYTES,
+    "scratch_threshold_bytes": SCRATCH_BYTES,
+    "spend_usd": "0.00",
+}
+DIAGNOSTIC_TURNS = (
+    "local-explanation.t1",
+    "true-local-miss.t1",
+    "direct-map.t1",
+    "explain-to-map.t2",
+    "resolve-term.t2",
+)
+LOCAL_ENV = {
+    "CUDA_VISIBLE_DEVICES": "",
+    "PYTHON_DOTENV_DISABLED": "1",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1",
+    "LANGSMITH_TRACING": "false",
+    "LANGCHAIN_TRACING_V2": "false",
+    "WP2_LANGSMITH_ENABLED": "false",
+    "CHAT_METRICS_ENABLED": "false",
+    "OMP_NUM_THREADS": "2",
+    "MKL_NUM_THREADS": "2",
+}
+
+
+def require(condition, reason):
+    if not condition:
+        raise EvaluationGuardUnavailable(reason)
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def is_digest(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def private(path, *, directory=False):
+    details = path.lstat()
+    file_type = stat.S_ISDIR if directory else stat.S_ISREG
+    return (
+        file_type(details.st_mode)
+        and details.st_uid == os.getuid()
+        and not details.st_mode & 0o077
+    )
+
+
+def read_private(path):
+    require(
+        path.is_absolute() and private(path),
+        "expected an owner-only regular input file",
+    )
+    # Read its bytes once: the operator may atomically replace a refresh input.
+    payload = path.read_bytes()
+    return json.loads(payload), hashlib.sha256(payload).hexdigest()
+
+
+def utc_time(text):
+    value = datetime.fromisoformat(text)
+    require(value.utcoffset() == timedelta(0), "expected a UTC timestamp")
+    return value.astimezone(UTC)
+
+
+def approved_daily_batch_limit(plan, grant=None):
+    """Resolve the separate daily limit while preserving unmarked one-run approvals."""
+    field = "daily_batch_limit"
+    limit = plan.get(field, ATTEMPTS)
+    require(
+        type(limit) is int
+        and limit in (ATTEMPTS, SAME_DAY_ATTEMPTS)
+        and (
+            grant is None
+            or (
+                (field in plan) == (field in grant)
+                and type(grant.get(field, ATTEMPTS)) is int
+                and grant.get(field, ATTEMPTS) == limit
+            )
+        ),
+        "daily reservation limit is invalid or differs between approvals",
+    )
+    return limit
+
+
+def read_quota(path, identity, reserve, daily_batch_limit=ATTEMPTS):
+    """Read only the attested free-request counter from the pinned key/pool."""
+    try:
+        row, sha = read_private(path)
+        observed, reset = (
+            utc_time(row[field]) for field in ("observed_at", "reset_at")
+        )
+        midnight = observed.replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ) + timedelta(days=1)
+        require(
+            row.get("source") == QUOTA_SOURCE
+            and all(row.get(k) == v for k, v in identity.items())
+            and reset == midnight,
+            "free-request observation source, key, pool, route or reset differs",
+        )
+        used, limit, remaining = (row[key] for key in ("used", "limit", "remaining"))
+        require(
+            all(type(value) is int and value >= 0 for value in (used, limit, remaining))
+            and used + remaining == limit,
+            "invalid free-model request counts",
+        )
+        return {
+            "provider": "openrouter",
+            "model": identity["model"],
+            "observed_at": observed.isoformat(),
+            "remaining_requests": remaining,
+            "demo_reserve": reserve,
+            "daily_batch_limit": daily_batch_limit,
+        }, sha
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise EvaluationGuardUnavailable(
+            "free-request observation is unavailable or malformed"
+        ) from None
+
+
+class SubmitWindow:
+    """Check a full turn fits before the deadline or the current quota expires."""
+
+    def __init__(self, guard, scope, identity, reserve, refresh_files, deadline):
+        self.guard = guard
+        self.scope = scope
+        self.identity = identity
+        self.reserve = reserve
+        self.refresh_files = iter(refresh_files)
+        self.deadline = deadline
+        self.started_submits = 0
+
+    def check(self, _submission=None):
+        require(
+            (self.deadline - self.guard._clock()).total_seconds() > TURN_WINDOW,
+            "insufficient grant time for another complete turn",
+        )
+        if self.guard.fresh_seconds() <= TURN_WINDOW:
+            require(self.started_submits > 0, "initial observation is too old to start")
+            path = next(self.refresh_files, None)
+            require(path is not None, "quota refresh unavailable for the next turn")
+            updated, sha = read_quota(
+                path, self.identity, self.reserve, self.guard.quota["daily_batch_limit"]
+            )
+            self.guard.refresh(updated, scope=self.scope, source_sha256=sha)
+        require(
+            self.guard.fresh_seconds() > TURN_WINDOW,
+            "quota refresh leaves insufficient turn time",
+        )
+        day = self.guard.state["days"][self.guard.day]
+        require(
+            self.guard.attempts < self.guard.max_attempts
+            and len(day["reservations"]) < day["ceiling"],
+            "no provider capacity remains for the next turn",
+        )
+        self.started_submits += 1
+
+
+def load_pilot_support(path):
+    spec = importlib.util.spec_from_file_location("wp3d_accepted_pilot_support", path)
+    support = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(support)
+    return support
+
+
+def suite_selection():
+    from backend.evaluation.learner_tasks import (
+        GENERATED_BRANCH_POLICY,
+        load_task_suite,
+    )
+    from backend.evaluation.task_benchmark import contract_digest
+
+    suite = load_task_suite().model_copy(
+        update={"branch_policy": GENERATED_BRANCH_POLICY}
+    )
+    tasks = [task.id for task in suite.tasks]
+    turns = [turn.id for task in suite.tasks for turn in task.turns]
+    require(len(tasks) == 12 and len(turns) == 20, "expected the full v5 learner suite")
+    return suite, {
+        "contract_sha256": contract_digest(suite),
+        "tasks": tasks,
+        "turns": turns,
+    }
+
+
+def source_controls(archive):
+    root = Path.cwd()
+    require(
+        not (root / ".env").exists() and not (root / ".git").exists(),
+        "use the verified source-only archive",
+    )
+    archived = set()
+    with tarfile.open(archive, "r:") as bundle:
+        for member in bundle:
+            if member.isdir():
+                continue
+            relative = Path(member.name)
+            path = root / relative
+            require(
+                member.isfile()
+                and not relative.is_absolute()
+                and ".." not in relative.parts
+                and path.resolve() == path
+                and relative.as_posix() not in archived,
+                "invalid source archive entry",
+            )
+            with bundle.extractfile(member) as captured:
+                require(
+                    digest(path) == hashlib.file_digest(captured, "sha256").hexdigest(),
+                    "extracted source differs from the approved archive",
+                )
+            archived.add(relative.as_posix())
+    require(
+        all(str(path.relative_to(root)) in archived for path in root.rglob("*.py")),
+        "unarchived Python source exists in the archive tree",
+    )
+    runtime = {
+        str(path.relative_to(root)): digest(path)
+        for folder in ("app", "backend")
+        for path in sorted((root / folder).rglob("*.py"))
+        if not path.is_relative_to(root / "backend/evaluation")
+    }
+    require(runtime and archive.is_file(), "source archive or runtime tree unavailable")
+    return {
+        "runtime_sha256": content_sha256(runtime),
+        "source_archive_sha256": digest(archive),
+        "lock_sha256": digest(root / "uv.lock"),
+        "base_commit": BASE,
+    }
+
+
+def environment():
+    return {
+        "python": sys.version.split()[0],
+        "machine": os.uname().machine,
+        "pins_sha256": content_sha256(
+            sorted((item.metadata["Name"], item.version) for item in distributions())
+        ),
+        "environment": LOCAL_ENV,
+    }
+
+
+def verify_assets(assets):
+    from scripts.evaluate_retrieval_pipeline import local_embedder_identity
+
+    storage = Path(assets["storage_dir"])
+    encoder = Path(assets["embedder_model_path"])
+    require(
+        set(assets["snapshot_file_sha256"])
+        == {
+            "postprocessed_graph_storage_manifest.json",
+            "docstore.json",
+            "property_graph_store.json",
+            "graph_store.json",
+            "index_store.json",
+            "default__vector_store.json",
+        },
+        "unexpected storage asset inventory",
+    )
+    require(
+        all(
+            (storage / name).resolve().is_relative_to(storage.resolve())
+            for name in {*assets["snapshot_file_sha256"], "image__vector_store.json"}
+        ),
+        "prepared storage files resolve outside the verified asset root",
+    )
+    snapshot_hashes = {
+        file: digest(storage / file) for file in assets["snapshot_file_sha256"]
+    }
+    require(
+        snapshot_hashes == assets["snapshot_file_sha256"],
+        "prepared storage content differs",
+    )
+    snapshot_hashes["image__vector_store.json"] = digest(
+        storage / "image__vector_store.json"
+    )
+    encoder_identity = local_embedder_identity(encoder)
+    require(
+        encoder_identity == assets["embedder_identity"], "local encoder tree differs"
+    )
+    actual = storage_snapshot_identity(storage)
+    require(actual == assets["storage_identity"], "prepared snapshot identity differs")
+    manifest_file = storage / assets["index_manifest"]
+    manifest = json.loads(manifest_file.read_bytes())
+    postprocess = Path(assets["postprocess_path"])
+    manifest_relative = Path(manifest["postprocess_dir"])
+    require(
+        (
+            manifest_relative.is_absolute()
+            and manifest_relative.resolve() == postprocess.resolve()
+        )
+        or (
+            not manifest_relative.is_absolute()
+            and (Path.cwd() / manifest_relative).resolve() == postprocess.resolve()
+        ),
+        "prepared reference sidecar root differs from the source archive mount",
+    )
+    sidecar_names = ("llm_concept_registry.jsonl", "llm_graph_projection_preview.jsonl")
+    require(
+        all(
+            (postprocess / name).resolve().is_relative_to(postprocess.resolve())
+            for name in sidecar_names
+        ),
+        "prepared sidecars resolve outside their verified asset root",
+    )
+    sidecars = {name: digest(postprocess / name) for name in sidecar_names}
+    require(
+        sidecars == assets["sidecar_file_sha256"], "prepared reference sidecars differ"
+    )
+    return {
+        "snapshot_assets": {
+            "manifest_sha256": [digest(manifest_file)],
+            "assets_sha256": content_sha256(
+                {"storage": snapshot_hashes, "sidecars": sidecars}
+            ),
+            "index_build_attestation": "unavailable",
+        },
+        "embedder": encoder_identity
+        | {
+            "parameters": {
+                "device": "cpu",
+                "dtype": "float32",
+                "normalize": True,
+                "dimensions": 384,
+                "max_sequence": 256,
+                "batch_size": 5,
+            },
+        },
+    }
+
+
+def draft_inputs(pilot_plan, support_path, archive, postprocess, transfer_policy):
+    suite, selection = suite_selection()
+    historical = json.loads(pilot_plan.read_bytes())
+    assets = historical["assets"] | {
+        "postprocess_path": str(postprocess),
+        "sidecar_file_sha256": {
+            name: digest(postprocess / name)
+            for name in (
+                "llm_concept_registry.jsonl",
+                "llm_graph_projection_preview.jsonl",
+            )
+        },
+    }
+    return suite, {
+        "schema_version": "wp3d-full-baseline-plan-v1",
+        "status": "draft",
+        "selection": selection,
+        "caps": CAPS,
+        "daily_batch_limit": SAME_DAY_ATTEMPTS,
+        "workflow_code": source_controls(archive),
+        "environment": environment(),
+        "assets": assets,
+        "asset_controls": verify_assets(assets),
+        "pilot_support_sha256": digest(support_path),
+        "ledger_path": historical["quota_requirements"]["ledger_path"],
+        "capture_turn_ids": selection["turns"],
+        "diagnostic_turn_ids": list(DIAGNOSTIC_TURNS),
+        "serving_evidence_policy": FIXED_ROUTE_EVIDENCE_POLICY,
+        "authorization_evidence": None,
+        "transfer_policy_path": str(transfer_policy),
+        "transfer_policy_sha256": load_transfer_policy(transfer_policy).sha256,
+    }
+
+
+def preparation(support, assets, scratch, key, diagnostics, *, preview=False):
+    from backend.configs.paths import PathSettings
+    from backend.configs.search import KnowledgeGraphSearchSettings
+    from backend.configs.storage import LocalStorageSettings, StorageSettings
+    from backend.evaluation.application_delivery import (
+        prepare_guarded_reflex_workflow,
+        prepared_application_controls,
+    )
+    from backend.workflows.agents.retrieval_diagnostics import (
+        prepare_retrieval_diagnostics,
+    )
+
+    storage_path = Path(assets["storage_dir"])
+    encoder_path = Path(assets["embedder_model_path"])
+    if preview:
+        indexer = SimpleNamespace(
+            path_settings=PathSettings(_env_file=None, local_storage_dir=storage_path),
+            kg_search_settings=KnowledgeGraphSearchSettings(_env_file=None),
+            get_retriever=lambda _: object(),
+        )
+    else:
+        indexer, loaded_path, loaded_identity = support.load_prepared(
+            {"assets": assets}, scratch, synthetic=False
+        )
+        require(
+            loaded_path == encoder_path.resolve()
+            and loaded_identity == assets["embedder_identity"]
+            and indexer.path_settings.local_storage_dir.resolve()
+            == storage_path.resolve(),
+            "loaded storage or query encoder differs from the verified assets",
+        )
+    models, limits = support.settings(MODEL, key, encoder_path)
+    storage = LocalStorageSettings(_env_file=None, storage_path=storage_path)
+    storage_settings = StorageSettings(
+        _env_file=None,
+        document_storage=storage,
+        index_storage=storage,
+        vector_storage=storage,
+        property_graph_storage=storage,
+    )
+    with prepare_retrieval_diagnostics(bool(diagnostics)):
+        wrapper = prepare_guarded_reflex_workflow(
+            limits,
+            models_settings=models,
+            path_settings=indexer.path_settings,
+            storage_settings=storage_settings,
+            indexer=indexer,
+        )
+    settings = limits.settings
+    require(
+        not settings.shared_quotas_enabled
+        and settings.global_active_workflows == CAPS["offered_concurrency"]
+        and settings.max_logical_llm_calls_per_turn == CAPS["max_turn_logical_calls"]
+        and settings.max_llm_attempts_per_turn == CAPS["max_turn_attempts"]
+        and settings.max_retries_per_turn == CAPS["max_turn_retries"]
+        and settings.workflow_timeout_seconds == CAPS["workflow_seconds"]
+        and settings.workflow_lease_seconds == CAPS["lease_seconds"],
+        "prepared application admission caps differ",
+    )
+    controls = prepared_application_controls(wrapper, split_settings=True)
+    roles, wire = support.preview_details(wrapper)
+    require(
+        all(roles[role]["request_timeout"] == CAPS["request_seconds"] for role in wire),
+        "prepared provider request timeout differs",
+    )
+    require(
+        controls["retrieval_configuration"]["analyst_variant"]
+        == "legacy_vector_context"
+        and controls["retrieval_configuration"]["visualizer_variant"] == "optimized"
+        and controls["retrieval_configuration"]["reranker"] == "inactive",
+        "prepared retrieval defaults differ",
+    )
+    require(
+        wire.keys() == support.ROLE_CAPS.keys()
+        and all(
+            row["max_tokens"] == support.ROLE_CAPS[role] for role, row in wire.items()
+        ),
+        "prepared role token caps differ",
+    )
+    require(
+        any(
+            binding.get("response_format", {}).get("json_schema", {}).get("strict")
+            is True
+            for binding in wire["orchestrator"]["bindings"]
+        ),
+        "strict Orchestrator routing is unavailable",
+    )
+    return (
+        indexer,
+        wrapper,
+        limits,
+        {"effective_controls": controls, "roles": roles, "wire": wire},
+    )
+
+
+def fixed_role_serving(wire):
+    """Derive configured role identities from the prepared fixed OpenRouter wire."""
+    configured = {}
+    for role, row in wire.items():
+        provider = row["provider"]
+        require(
+            row["endpoint"] == ENDPOINT
+            and row["model"] == MODEL
+            and set(provider) <= {"only", "allow_fallbacks", "require_parameters"}
+            and provider.get("only") == [UPSTREAM]
+            and provider.get("allow_fallbacks") is False
+            and (
+                provider.get("require_parameters") is None
+                or type(provider["require_parameters"]) is bool
+            )
+            and (role != "orchestrator" or provider["require_parameters"] is True)
+            and all(
+                binding.get("provider", provider) == provider
+                for binding in row["bindings"]
+            ),
+            "prepared wire routing controls differ",
+        )
+        configured[role] = {
+            "configured_sha256": content_sha256(
+                ["openrouter", MODEL, UPSTREAM, provider.get("require_parameters")]
+            ),
+            "observed_sha256": None,
+        }
+    return configured
+
+
+def verify_role_serving(plan, wire):
+    configured = fixed_role_serving(wire)
+    roles = plan["role_serving"]
+    require(
+        plan["serving_evidence_policy"] == FIXED_ROUTE_EVIDENCE_POLICY
+        and isinstance(roles, dict)
+        and roles.keys() == configured.keys()
+        and all(
+            isinstance(row, dict)
+            and set(row) == {"configured_sha256", "observed_sha256"}
+            and row["configured_sha256"] == configured[role]["configured_sha256"]
+            and (row["observed_sha256"] is None or is_digest(row["observed_sha256"]))
+            for role, row in roles.items()
+        ),
+        "approved per-role configured route differs",
+    )
+
+
+def load_transfer_policy(path, expected_sha=None):
+    require(
+        path.is_absolute()
+        and path.resolve() == path
+        and private(path)
+        and private(path.parent, directory=True),
+        "evaluation transfer policy must be an owner-only control",
+    )
+    with path.open("rb") as file:
+        policy = TransferPolicy(file.read(16_385))
+    require(
+        expected_sha is None or policy.sha256 == expected_sha,
+        "evaluation transfer policy digest differs",
+    )
+    return policy
+
+
+def verified_grant(args, plan, plan_sha, selection, key):
+    grant, grant_sha = read_private(args.grant)
+    require(
+        is_digest(args.grant_sha256) and grant_sha == args.grant_sha256,
+        "grant bytes differ from the independently approved SHA-256",
+    )
+    approved_daily_batch_limit(plan, grant)
+    now = datetime.now(UTC)
+    starts, ends = (utc_time(grant[field]) for field in ("starts_at", "ends_at"))
+    collection_seconds = grant["collection_seconds"]
+    require(
+        grant.get("authorization") == "one-wp3d-v5-full-application-run"
+        and grant.get("plan_sha256") == plan_sha
+        and is_digest(plan.get("transfer_policy_sha256"))
+        and grant.get("transfer_policy_sha256") == plan["transfer_policy_sha256"]
+        and grant.get("source_archive_sha256")
+        == plan["workflow_code"]["source_archive_sha256"]
+        and grant.get("launcher_sha256") == digest(Path(__file__))
+        and grant.get("benchmark_freeze_sha256") == selection["contract_sha256"]
+        and grant.get("scratch") == str(args.scratch)
+        and now.date() == starts.date() == ends.date()
+        and starts <= now < ends
+        and type(collection_seconds) is int
+        and 0 < collection_seconds <= 1800
+        and now + timedelta(seconds=collection_seconds + GRACE_SECONDS) <= ends
+        and grant.get("spend_usd") == CAPS["spend_usd"]
+        and grant.get("allowed_attempts") == ATTEMPTS
+        and grant.get("grace_seconds") == GRACE_SECONDS,
+        "grant does not cover this exact execution",
+    )
+    identity = grant["identity"]
+    require(
+        set(identity) == {"key_sha256", "model", "upstream", "pool_id", "grant_id"}
+        and identity.get("key_sha256") == hashlib.sha256(key.encode()).hexdigest()
+        and identity.get("model") == MODEL
+        and identity.get("upstream") == UPSTREAM
+        and isinstance(identity.get("pool_id"), str)
+        and identity["pool_id"].strip()
+        and re.fullmatch(r"[A-Za-z0-9_-]{12,80}", identity.get("grant_id", "")),
+        "unapproved key or request pool",
+    )
+    require(
+        type(grant["demo_reserve"]) is int
+        and grant["demo_reserve"] >= 20
+        and isinstance(grant["refresh_files"], list)
+        and len(grant["refresh_files"]) <= 2
+        and len(set(grant["refresh_files"])) == len(grant["refresh_files"]),
+        "invalid immutable reserve or refresh slots",
+    )
+    evidence_path = Path(grant["evidence_path"])
+    evidence, evidence_sha = read_private(evidence_path)
+    require(
+        evidence_sha == plan["authorization_evidence"] == grant["evidence_sha256"]
+        and evidence["identity"] == identity
+        and evidence["endpoint"] == ENDPOINT
+        and evidence.get("transfer_policy_sha256") == plan["transfer_policy_sha256"]
+        and isinstance(evidence.get("transfer_scope"), str)
+        and bool(evidence["transfer_scope"].strip())
+        and utc_time(evidence["verified_at"]).date() == now.date()
+        and utc_time(evidence["verified_at"]) <= now < utc_time(evidence["valid_until"])
+        and now + timedelta(seconds=collection_seconds)
+        <= utc_time(evidence["valid_until"])
+        and all(
+            evidence.get(field) is True
+            for field in (
+                "fixed_free_route_verified",
+                "all_charges_zero",
+                "data_transfer_approved",
+                "retention_and_training_verified",
+                "documented_limits_reviewed",
+                "advertised_capabilities_reviewed",
+                "evaluation_egress_controls_verified",
+            )
+        ),
+        "current serving, privacy, transfer, entitlement or spend proof is unavailable",
+    )
+    return grant, grant_sha, now + timedelta(seconds=collection_seconds)
+
+
+def claim_grant(ledger, grant_id, grant_sha):
+    path = ledger.parent / f"wp3d-{grant_id}.claim"
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(grant_sha + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    fd = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _hard_application_deadline(_signum, _frame):
+    raise KeyboardInterrupt("WP3D application deadline reached")
+
+
+def stop_on_unavailable_route(guard):
+    def check(response):
+        if response.status_code in {401, 402, 403, 404}:
+            raise EvaluationGuardUnavailable(
+                "fixed provider rejected the approved route"
+            )
+
+    async def check_async(response):
+        check(response)
+
+    for sync, asynchronous in guard._clients:
+        sync.event_hooks["response"].append(check)
+        asynchronous.event_hooks["response"].append(check_async)
+
+
+def collect(args):
+    from backend.evaluation.application_delivery import run_reflex_task_benchmark
+    from backend.evaluation.evaluation_reporting import TASK_RUN_CHECKPOINT, _write_json
+    from backend.evaluation.task_benchmark import GeneratedTaskSetup
+    from backend.evaluation.task_web_fixture import PUBLIC_WEB_FIXTURE_SHA256
+    from backend.utils.chat_limits import bind_evaluation_budget
+
+    plan, plan_sha = read_private(args.plan)
+    suite, selection = suite_selection()
+    key = os.environ.get("OPENROUTER_API_KEY")
+    require(
+        key and not os.environ.get("OFFLINE_NETWORK_LOG"),
+        "no live credential/grant environment",
+    )
+    require(
+        plan["schema_version"] == "wp3d-full-baseline-plan-v1"
+        and plan["status"] == "reviewed"
+        and plan.get("caps") == CAPS
+        and selection == plan["selection"]
+        and plan["capture_turn_ids"] == selection["turns"]
+        and plan["diagnostic_turn_ids"] == list(DIAGNOSTIC_TURNS)
+        and plan["workflow_code"] == source_controls(args.archive)
+        and plan["environment"] == environment()
+        and plan["pilot_support_sha256"] == digest(args.pilot_support),
+        "approved source, task selection, capture or runtime environment differs",
+    )
+    grant, grant_sha, deadline = verified_grant(args, plan, plan_sha, selection, key)
+    daily_batch_limit = approved_daily_batch_limit(plan, grant)
+    started = monotonic()
+    with ExitStack() as cleanup:
+        old_handler = signal.signal(signal.SIGALRM, _hard_application_deadline)
+        cleanup.callback(signal.signal, signal.SIGALRM, old_handler)
+        signal.setitimer(signal.ITIMER_REAL, grant["collection_seconds"])
+        cleanup.callback(signal.setitimer, signal.ITIMER_REAL, 0)
+        ledger, output, initial = map(
+            Path, (grant["ledger"], grant["output"], grant["initial_quota"])
+        )
+        refresh_paths = tuple(map(Path, grant["refresh_files"]))
+        require(
+            str(ledger) == plan["ledger_path"]
+            and ledger.is_absolute()
+            and ledger.resolve() == ledger
+            and private(ledger.parent, directory=True)
+            and (not ledger.exists() or private(ledger))
+            and (
+                not ledger.with_suffix(".lock").exists()
+                or private(ledger.with_suffix(".lock"))
+            )
+            and not ledger.is_relative_to(args.scratch)
+            and output.parent == args.scratch
+            and output.resolve() == output
+            and not output.exists()
+            and initial not in refresh_paths
+            and all(
+                path.is_absolute()
+                and private(path.parent, directory=True)
+                and not path.resolve().is_relative_to(args.scratch)
+                and not path.resolve().is_relative_to(ledger.parent)
+                for path in (initial, *refresh_paths)
+            ),
+            "quota, ledger or output root is outside the approved private layout",
+        )
+        require(
+            len(os.sched_getaffinity(0)) <= 2
+            and resource.getrlimit(resource.RLIMIT_AS) == (AS_BYTES, AS_BYTES)
+            and all(
+                os.environ.get(name)
+                and Path(os.environ[name]).resolve().is_relative_to(args.scratch)
+                for name in ("TMPDIR", "HOME", "XDG_CACHE_HOME", "HF_HOME", "NLTK_DATA")
+            ),
+            "reviewed CPU, memory or scratch isolation is absent",
+        )
+        write_roots = (args.scratch, ledger.parent)
+        transfer_path = Path(plan["transfer_policy_path"])
+        read_roots = (
+            transfer_path,
+            Path.cwd(),
+            args.pilot_support,
+            args.archive,
+            args.plan,
+            args.grant,
+            *(
+                Path(plan["assets"][key])
+                for key in ("storage_dir", "embedder_model_path", "postprocess_path")
+            ),
+        )
+        require(
+            not any(
+                path.resolve().is_relative_to(root)
+                or root.is_relative_to(path.resolve())
+                for path in read_roots
+                for root in write_roots
+            ),
+            "the source, grant, plan, and prepared assets must be outside live write roots",
+        )
+        transfer_policy = load_transfer_policy(
+            transfer_path, plan["transfer_policy_sha256"]
+        )
+        support = load_pilot_support(args.pilot_support)
+        support.restrict_live_writes(args.scratch, ledger.parent)
+        watch = support.start_scratch_watch(args.scratch, SCRATCH_BYTES)
+        cleanup.callback(watch.set)
+        require(
+            verify_assets(plan["assets"]) == plan["asset_controls"],
+            "prepared assets changed",
+        )
+        initial_quota, sha = read_quota(
+            initial, grant["identity"], grant["demo_reserve"], daily_batch_limit
+        )
+        require(
+            sha == grant["initial_quota_sha256"],
+            "initial quota does not match the grant",
+        )
+        scope = content_sha256(
+            {"grant_sha256": grant_sha, "identity": grant["identity"]}
+        )
+        with (
+            EvaluationGuard(
+                ledger,
+                quota=initial_quota,
+                max_attempts=ATTEMPTS,
+                fixed_provider=UPSTREAM,
+                quota_scope=scope,
+                max_refreshes=len(refresh_paths),
+            ) as guard,
+            bind_evaluation_budget(guard),
+        ):
+            day = guard.state["days"][guard.day]
+            before = len(day["reservations"])
+            require(
+                day["ceiling"] - before >= ATTEMPTS,
+                "initial quota and ledger cannot cover the full allowance",
+            )
+            indexer, wrapper, limits, loaded = preparation(
+                support, plan["assets"], args.scratch, key, plan["diagnostic_turn_ids"]
+            )
+            require(
+                all(plan[field] == value for field, value in loaded.items()),
+                "loaded workflow differs from the approved wire and settings",
+            )
+            verify_role_serving(plan, loaded["wire"])
+            baseline = plan["asset_controls"] | {
+                "workflow_code": plan["workflow_code"],
+                "serving_evidence_policy": plan["serving_evidence_policy"],
+                "role_serving": plan["role_serving"],
+                "transfer_policy_sha256": transfer_policy.sha256,
+                "capture_contract": content_sha256(
+                    [
+                        "wp3d-full-v1",
+                        "separate-finalized-fields-v1",
+                        PUBLIC_WEB_FIXTURE_SHA256,
+                    ]
+                ),
+            }
+            controls = dict(loaded["effective_controls"])
+            for field in ("model_admission", "retrieval_configuration"):
+                baseline[field] = controls.pop(field)
+            setup = GeneratedTaskSetup(
+                **controls,
+                comparison_plan_sha256=plan_sha,
+                storage_backend="local",
+                environment=content_sha256(plan["environment"]),
+                evidence_semantics=content_sha256(
+                    ["reflex-finalized", "response-bound", "semantic-inputs-v1"]
+                ),
+                routing_policy=content_sha256(
+                    [ENDPOINT, MODEL, UPSTREAM, "fixed-no-fallback"]
+                ),
+                cache_state="warm",
+                timing_boundary="reflex_application",
+                task_ids=selection["tasks"],
+                approved_review_turn_ids=plan["capture_turn_ids"],
+                retrieval_diagnostic_turn_ids=plan["diagnostic_turn_ids"],
+                baseline_controls=baseline,
+            )
+            window = SubmitWindow(
+                guard,
+                scope,
+                grant["identity"],
+                grant["demo_reserve"],
+                refresh_paths,
+                deadline,
+            )
+            support.enforce_transport(guard, MODEL, UPSTREAM)
+            stop_on_unavailable_route(guard)
+            require(
+                min(guard.fresh_seconds(), (deadline - guard._clock()).total_seconds())
+                > TURN_WINDOW,
+                "initial observation or grant is too old to start",
+            )
+            claim_grant(ledger, grant["identity"]["grant_id"], grant_sha)
+            try:
+                result = run_reflex_task_benchmark(
+                    output,
+                    setup=setup,
+                    prepare_workflow=lambda _: wrapper,
+                    limits=limits,
+                    retrieval_settings=indexer.kg_search_settings,
+                    get_document=lambda chunk_id: (
+                        indexer.storage_context.docstore.get_document(
+                            chunk_id, raise_error=False
+                        )
+                    ),
+                    authorized=True,
+                    private_scratch=args.scratch,
+                    suite=suite,
+                    before_submit=window.check,
+                    transfer_policy=transfer_policy,
+                )
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                try:
+                    durable = json.loads(ledger.read_bytes())["days"][guard.day]
+                    ledger_after = len(durable["reservations"])
+                except (OSError, ValueError, TypeError, KeyError):
+                    durable, ledger_after = {}, None
+                accounted = (
+                    ledger_after is not None and ledger_after - before == guard.attempts
+                )
+                receipt = {
+                    "grant_sha256": grant_sha,
+                    "plan_sha256": plan_sha,
+                    "verified_prefix_artifacts": {
+                        name: digest(output / name)
+                        for name in (
+                            TASK_RUN_CHECKPOINT,
+                            "manifest.json",
+                            "task_suite.json",
+                        )
+                        if (output / name).is_file()
+                    },
+                    "initial_quota_sha256": sha,
+                    "quota_scope": scope,
+                    "quota_source": QUOTA_SOURCE,
+                    "elapsed_seconds": monotonic() - started,
+                    "application_deadline": deadline.isoformat(),
+                    "allowed_attempts": ATTEMPTS,
+                    "daily_batch_limit": daily_batch_limit,
+                    "effective_daily_ceiling_before": day["ceiling"],
+                    "effective_daily_ceiling_after": durable.get("ceiling"),
+                    "ledger_before": before,
+                    "ledger_after": ledger_after,
+                    "accounting_reconciled": accounted,
+                    **guard.provenance(),
+                    "refreshes": [
+                        row
+                        for row in durable.get("refreshes", ())
+                        if row["scope_sha256"] == scope
+                    ],
+                }
+                _write_json(args.scratch / "execution-receipt.json", receipt)
+                require(accounted, "guard and durable reservations differ")
+            print(
+                json.dumps({"registered": result["registered"], "output": str(output)})
+            )
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    for mode in ("preview", "collect"):
+        command = modes.add_parser(mode)
+        for field in ("archive", "scratch", "pilot-support"):
+            command.add_argument(f"--{field}", type=Path, required=True)
+    for field in ("pilot-plan", "postprocess", "transfer-policy"):
+        modes.choices["preview"].add_argument(f"--{field}", type=Path, required=True)
+    for field in ("plan", "grant"):
+        modes.choices["collect"].add_argument(f"--{field}", type=Path, required=True)
+    modes.choices["collect"].add_argument("--grant-sha256", required=True)
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+    require(
+        args.scratch.resolve() == args.scratch
+        and args.scratch.is_relative_to(Path("/tmp"))
+        and private(args.scratch, directory=True)
+        and all(os.environ.get(name) == value for name, value in LOCAL_ENV.items())
+        and not any(
+            os.environ.get(name)
+            for name in (
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            )
+        ),
+        "use the reviewed telemetry-free CPU environment and owner-only scratch",
+    )
+    if args.mode == "collect":
+        collect(args)
+        return
+    from backend.utils.chat_limits import bind_evaluation_budget
+
+    require(
+        os.environ.get("OFFLINE_NETWORK_LOG")
+        and not os.environ.get("OPENROUTER_API_KEY"),
+        "preview requires the offline guard and no real credential",
+    )
+    _, draft = draft_inputs(
+        args.pilot_plan,
+        args.pilot_support,
+        args.archive,
+        args.postprocess,
+        args.transfer_policy,
+    )
+    support = load_pilot_support(args.pilot_support)
+    ledger = args.scratch / "preview-ledger.json"
+    require(not ledger.exists(), "preview requires a fresh scratch ledger")
+    quota = {
+        "observed_at": datetime.now(UTC).isoformat(),
+        "provider": "openrouter",
+        "model": MODEL,
+        "remaining_requests": draft["daily_batch_limit"],
+        "demo_reserve": 0,
+        "daily_batch_limit": draft["daily_batch_limit"],
+    }
+    with (
+        EvaluationGuard(
+            ledger, quota=quota, max_attempts=ATTEMPTS, fixed_provider=UPSTREAM
+        ) as guard,
+        bind_evaluation_budget(guard),
+    ):
+        _, _, _, loaded = preparation(
+            support,
+            draft["assets"],
+            args.scratch,
+            "offline-placeholder",
+            draft["diagnostic_turn_ids"],
+            preview=True,
+        )
+        require(not any(guard.provenance().values()), "preview reserved a dispatch")
+        draft["role_serving"] = fixed_role_serving(loaded["wire"])
+        print(json.dumps(draft | loaded, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (EvaluationGuardUnavailable, ValueError, KeyError, OSError) as error:
+        sys.exit(str(error))

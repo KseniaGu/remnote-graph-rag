@@ -47,6 +47,7 @@ from backend.utils.chat_limits import (
 from backend.utils.chat_metrics import metrics
 from backend.utils.chat_observations import ProviderAttempt
 from backend.utils.chat_tracing import TOOLS
+from backend.utils.evaluation_transfer import redact, transfer_policy_active
 from backend.utils.helpers import get_logger
 from backend.utils.prompt_engine import PromptEngine
 from backend.utils.session_memory import compress_text
@@ -514,6 +515,11 @@ class LearnerWorkflow:
             model = getattr(self, role_type.name)
             run_name = role_type.name
             provider_settings = getattr(self.models_settings, role_type.name)
+
+        if transfer_policy_active():
+            messages_to_pass = [
+                (role, redact(content)) for role, content in messages_to_pass
+            ]
 
         context = get_current_chat_turn()
         provider = getattr(provider_settings, "provider", "ollama")
@@ -1049,7 +1055,7 @@ class LearnerWorkflow:
                         if "[RESEARCH_COMPLETE]" not in (state.context or "")
                         else ""
                     )
-                    formatted_context = f"{base_ctx}\n\n## Web Research Findings\n\n{research_result.key_findings}".lstrip()
+                    formatted_context = f"{base_ctx}\n\n## Web Research Findings\n\n{redact(research_result.key_findings)}".lstrip()
                     evidence = (
                         state.context_evidence.model_copy(deep=True)
                         if base_ctx and state.context_evidence
@@ -1058,12 +1064,14 @@ class LearnerWorkflow:
                     if research_result.sources:
                         formatted_context += "\n\n### Sources:\n"
                         for source in research_result.sources:
+                            display_title = redact(source.get("title", "Unknown"))
+                            display_url = redact(source.get("url", ""))
                             formatted_context += (
-                                f"- [{source.get('title', 'Unknown')}]({source.get('url', '')}) "
-                                f"({source.get('type', 'web')})\n"
+                                f"- [{display_title}]({display_url}) "
+                                f"({redact(source.get('type', 'web'))})\n"
                             )
-                            url = validated_web_url(source.get("url"))
-                            title = (source.get("title") or "").strip()
+                            url = validated_web_url(display_url)
+                            title = redact((source.get("title") or "").strip())
                             if url or title:
                                 row = ResponseSource(
                                     kind="web",

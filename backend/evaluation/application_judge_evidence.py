@@ -130,9 +130,11 @@ def verify_analyst_input(observation: Observation) -> VerifiedAnalystInput | Non
         if position >= events.index(model_end):
             return None
         model_input = _captured(model_start["application_payload"])
-        user_template, system_template = _captured(review["effective_prompts"])[
-            "analyst"
-        ]
+        user_template, system_template = (
+            _captured(review["effective_analyst_prompt"])
+            if "effective_analyst_prompt" in review
+            else _captured(review["effective_prompts"])["analyst"]
+        )
         if {field for _, field, _, _ in Formatter().parse(user_template) if field} != {
             "context",
             "input_text",
