@@ -170,19 +170,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--parsed-pdfs-dir",
         type=Path,
-        default=DEFAULT_RUN_ROOT / "parsed_pdfs",
         help="Parsed PDFs directory recorded in PathSettings.",
     )
     parser.add_argument(
         "--parsed-images-dir",
         type=Path,
-        default=DEFAULT_RUN_ROOT / "parsed_images",
         help="Parsed images directory recorded in PathSettings.",
     )
     parser.add_argument(
         "--parsed-texts-dir",
         type=Path,
-        default=DEFAULT_RUN_ROOT / "parsed_texts",
         help="Parsed external text directory recorded in PathSettings.",
     )
     parser.add_argument(
@@ -356,11 +353,14 @@ def make_query_sets(raw_query_sets: list[str] | None) -> list[list[str]]:
 def make_path_settings(args: argparse.Namespace) -> PathSettings:
     from backend.configs.paths import PathSettings
 
+    parsed_root = (
+        args.output_dir if args.comparison_setup else None
+    ) or DEFAULT_RUN_ROOT
     return PathSettings(
         raw_data_dir=args.raw_data_dir,
-        parsed_pdfs_dir=args.parsed_pdfs_dir,
-        parsed_images_dir=args.parsed_images_dir,
-        parsed_texts_dir=args.parsed_texts_dir,
+        parsed_pdfs_dir=args.parsed_pdfs_dir or parsed_root / "parsed_pdfs",
+        parsed_images_dir=args.parsed_images_dir or parsed_root / "parsed_images",
+        parsed_texts_dir=args.parsed_texts_dir or parsed_root / "parsed_texts",
         local_storage_dir=args.storage_dir,
     )
 
@@ -1596,10 +1596,19 @@ def main(argv: list[str] | None = None) -> int:
         elif args.output_dir is not None and not (
             args.validate_references_only or args.debug_default_queries
         ):
-            args.output_dir.mkdir(parents=True, exist_ok=False)
+            try:
+                args.output_dir.mkdir(parents=True, exist_ok=False)
+            except FileExistsError as exc:
+                if args.comparison_setup:
+                    raise FileExistsError(
+                        f"{args.output_dir}: leave the prepared retrieval output leaf absent"
+                    ) from exc
+                raise
             output_dir = args.output_dir
         else:
             output_dir = resolve_output_dir(args.output_dir, args.evaluation_root)
+        if args.comparison_setup:
+            args.output_dir = output_dir
         analyst_queries = args.analyst_query or DEFAULT_ANALYST_QUERIES
         visualizer_query_sets = make_query_sets(args.visualizer_query)
 

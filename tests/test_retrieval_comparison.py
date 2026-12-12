@@ -416,3 +416,41 @@ def test_requested_reranker_not_invoked_is_invalid_comparison(tmp_path):
     assert (
         result.observability["comparison_measurement_reason"] == "reranker not_invoked"
     )
+
+
+def test_prepared_parsed_paths_default_to_the_fresh_run(tmp_path):
+    from scripts import evaluate_retrieval_pipeline as retrieval
+
+    output = tmp_path / "retrieval"
+    explicit = tmp_path / "texts"
+    args = retrieval.parse_args(
+        [
+            "--comparison-setup",
+            str(tmp_path / "setup.json"),
+            "--storage-dir",
+            str(tmp_path / "storage"),
+            "--output-dir",
+            str(output),
+            "--parsed-texts-dir",
+            str(explicit),
+        ]
+    )
+    paths = retrieval.make_path_settings(args)
+    assert paths.parsed_pdfs_dir == output / "parsed_pdfs"
+    assert paths.parsed_images_dir == output / "parsed_images"
+    assert paths.parsed_texts_dir == explicit
+
+
+def test_prepared_output_leaf_is_owned_by_the_runner(tmp_path, capsys):
+    from scripts import evaluate_retrieval_pipeline as retrieval
+
+    output = tmp_path / "retrieval"
+    output.mkdir()
+    setup = tmp_path / "setup.json"
+    setup.write_text('{"schema_version": "evaluation-prepared-retrieval-setup-v2"}')
+    assert (
+        retrieval.main(["--comparison-setup", str(setup), "--output-dir", str(output)])
+        == 2
+    )
+    assert "leave the prepared retrieval output leaf absent" in capsys.readouterr().err
+    assert list(output.iterdir()) == []

@@ -119,6 +119,8 @@ reservations, the retained ledger ceiling, fresh free-request headroom and
 the demo reserve. The receipt shows the approved limits, effective daily
 ceiling before and after, and cumulative and per-run reservation counts.
 
+Use the [offline preparation and saved review workflow](full_evaluation_report_runbook.md#prepare-an-analyst-retrieval-candidate-offline) for a predeclared Analyst retrieval candidate. The guarded launcher accepts a suite-ordered whole-task selection and binds the V2 declaration separately from the grant's execution plan. The frozen suite, default full-baseline selection, and registered-run replay remain available.
+
 The opt-in `python -m scripts.wp3d_quota_metadata` operator supplies the
 initial observation and up to two scheduled updates using a separately
 approved metadata-only grant. It pins one HTTPS GET endpoint and the exact
@@ -528,7 +530,7 @@ requests and at most two verifiers derived from accepted extractions and their
 original saved evidence. The fixed Qwen 3.8 27B route requires a separate
 owner-approved transfer and current wire, privacy, quota and billing evidence.
 It preserves native verdicts and records raw grades, withheld reasons and owner
-adjudication separately. [Pilot worksheet](work_packages/wp3d_semantic_pilot_worksheet.md)
+adjudication separately. [Private worksheet workflow](full_evaluation_report_runbook.md#use-the-private-semantic-worksheet)
 
 
 Semantic judges are non-gating and require explicit provider confirmation.

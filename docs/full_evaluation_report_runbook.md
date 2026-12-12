@@ -191,7 +191,7 @@ admission requires the sealed approval, exact payload index, private account
 ledger and evaluation key descriptor. Resume with the same approval and
 account while the original deadline and quota observation are usable. The
 ledger preserves prior reservations, charges and any unresolved attempt. See
-the [semantic pilot worksheet](work_packages/wp3d_semantic_pilot_worksheet.md)
+the [private review worksheet workflow](#use-the-private-semantic-worksheet)
 for the selected deliveries and transfer scope.
 
 ## Report one run or compare two
@@ -237,7 +237,265 @@ retrieval sufficiency, answer completeness, faithfulness, conversation
 relevance, and pedagogy require their own evidence or rubric. The saved judge
 metric `conversational_continuity` retains its original rubric key.
 
-### Declare a controlled comparison
+### Prepare an Analyst retrieval candidate offline
+
+Use the accepted 5 GiB application archive and its locked dependencies as the
+base for a source-only extraction. Verify the archive from its checksum
+manifest before extracting. The WP3E candidate overlay consists of
+`scripts/run_wp3d_baseline.py`, `scripts/finalize_wp3d_grant.py` and
+`backend/evaluation/saved_run_comparison.py`. Include
+`scripts/evaluate_retrieval_pipeline.py` when testing the WP3E component setup.
+Stage `scripts/stage_packet.py` for offline packet assembly.
+Keep the archived application and workflow bytes, frozen cases, prompts and
+`uv.lock` as the measurement inputs. Build and hash a fresh source archive
+with those explicit overlay files before exposing the sidecars. Keep the
+original archive for baseline replay.
+
+From the repository root, stage one private workspace. This uses the
+retained lock-matched environment under the private WP3D preflight directory.
+On another host, use a cached lock-matched interpreter or create one with
+`uv sync --offline --locked --no-python-downloads --extra metrics --group evaluation`
+and an explicit writable `UV_PROJECT_ENVIRONMENT` and `UV_CACHE_DIR`. The
+offline cache needs every locked wheel for the host, including Protobuf.
+Verify the Python version, architecture and installed pins against the
+accepted plan. The preview checks the environment identity itself.
+
+~~~bash
+umask 077
+repo="$PWD"
+ev="$repo/data/evaluation"
+accepted="$ev/wp3d-baseline-execution/20261210-5g-proposed"
+trial="$accepted/trial-01"
+baseline="$trial/execution-evidence/trial-01"
+pilot="$ev/wp3d-pilot"
+python="$pilot/preflight/locked-venv/bin/python"
+deny="$ev/wp3d-branch-selector/socket_denied.py"
+support="$pilot/preflight/run_pilot.py"
+
+work="$(mktemp -d /tmp/wp3e.XXXXXXXX)"
+source="$work/source"
+scratch="$work/scratch"
+mkdir -m 700 "$source" "$scratch" "$work/control"
+mkdir -m 700 "$scratch"/{home,tmp,cache,hf,nltk}
+(cd "$accepted" && sha256sum -c SHA256SUMS)
+(cd "$trial/execution-evidence" && sha256sum -c SHA256SUMS)
+tar -xf "$accepted/source.tar" -C "$source"
+for file in scripts/{run_wp3d_baseline,finalize_wp3d_grant,evaluate_retrieval_pipeline,stage_packet}.py \
+            backend/evaluation/saved_run_comparison.py; do
+  install -m 600 "$repo/$file" "$source/$file"
+done
+test ! -e "$source/.env" && test ! -e "$source/.git"
+archive="$work/control/source.tar"
+tar --sort=name --owner=0 --group=0 --numeric-owner -cf "$archive" -C "$source" .
+sha256sum "$archive" "$source/uv.lock" "$support"
+
+postprocess="$(jq -er .postprocess_dir "$repo/storage/postprocessed_graph_storage_manifest.json")"
+mkdir -p "$source/$(dirname "$postprocess")"
+ln -s "$repo/$postprocess" "$source/$postprocess"
+~~~
+
+The extraction and its sidecar link sit outside the allowed write roots.
+For any reuse, verify the extraction against its archive again and check the
+sidecar target, snapshot and encoder against the plan. Use fresh scratch,
+caches, quota slots and an absent result leaf for each run. The accepted
+application profile uses two available CPUs, 5 GiB worker address space,
+8 GiB container memory, a sampled 1 GiB scratch threshold and serial fresh
+sessions against warm initialized assets. The preview verifies the snapshot
+inventory, sidecar bytes, local encoder, frozen suite, wire, retrieval settings
+and matched controls. In the approved deployment environment also check
+`taskset -pc $$`, `cat /sys/fs/cgroup/memory.max`, owner-only scratch and
+ledger roots, and current headroom before the corresponding launch.
+
+Define this offline command from the same shell. It applies the retained
+kernel socket denial and Landlock write policy before running the selected
+Python command. The only approved write root in this shell is the new
+scratch tree.
+
+~~~bash
+offline() (
+  cd "$source"
+  env -i PATH=/usr/local/bin:/usr/bin:/bin \
+    PYTHONPATH="$source/tests/offline_guard:$source" OFFLINE_REPOSITORY_ROOT="$source" \
+    OFFLINE_NETWORK_LOG="$scratch/network.log" \
+    HOME="$scratch/home" TMPDIR="$scratch/tmp" XDG_CACHE_HOME="$scratch/cache" \
+    HF_HOME="$scratch/hf" NLTK_DATA="$scratch/nltk" \
+    PYTHONDONTWRITEBYTECODE=1 PYTHON_DOTENV_DISABLED=1 CUDA_VISIBLE_DEVICES= \
+    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 LANGSMITH_TRACING=false LANGCHAIN_TRACING_V2=false \
+    WP2_LANGSMITH_ENABLED=false CHAT_METRICS_ENABLED=false \
+    OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
+    "$python" -B "$deny" -c '
+import os, sys
+from pathlib import Path
+from scripts.run_wp3d_baseline import load_pilot_support
+load_pilot_support(Path(sys.argv[1])).restrict_live_writes(Path(sys.argv[2]))
+os.execv(sys.executable, [sys.executable, "-B", *sys.argv[3:]])
+' "$support" "$scratch" "$@"
+)
+~~~
+
+Run the candidate preview against the registered baseline.
+
+~~~bash
+mkdir -m 700 "$scratch/preview"
+offline -m scripts.run_wp3d_baseline preview \
+  --archive "$archive" --scratch "$scratch/preview" --pilot-support "$support" \
+  --pilot-plan "$pilot/wp3d-nvidia-20261202t172219z/approved-plan.json" \
+  --postprocess "$repo/$postprocess" \
+  --transfer-policy "$ev/wp3d-transfer-scope/transfer-policy.json" \
+  --baseline-run "$baseline" \
+  --candidate-task local-explanation --candidate-task local-comparison \
+  --candidate-task explain-to-map \
+  --question 'What changes in application delivery and retrieval evidence with optimized Analyst retrieval?' \
+  > "$work/control/candidate-preview.json"
+test ! -s "$scratch/network.log"
+~~~
+
+This preview schedules five submits across three whole tasks, including all
+three turns of `explain-to-map`. The suite artifact still holds all 12
+frozen tasks. Detailed diagnostics apply to `local-explanation.t1` and
+`explain-to-map.t2`. The treatment uses optimized Analyst retrieval with
+reranking disabled. The baseline's legacy Analyst path leaves reranking
+inactive. Both arms use optimized Visualizer and the same approved application
+code and query assets. Use `preview` without the three candidate options
+for the existing full baseline mode.
+
+### Prepare one trial packet
+
+The private data index points to the credential-free packet rehearsal. The
+five files are `plan.json`, `grant-template.json`, `route-and-transfer.json`,
+`quota-policy.json` and `metadata-approval.json`. Use a separate packet for
+each repetition. Review the ordered task and capture lists, comparison
+question and treatment, approval window and scratch/output paths once per
+packet. The route and quota files carry independently reviewed current proofs
+for that window. The application and metadata approvals bind those bytes.
+Stage the five files in a fresh control directory with the packet
+builder used in the rehearsal. Supply `trial-settings.json` with
+`identity`, `starts_at`, `ends_at`, `scratch`, `ledger`, `output`,
+`collection_seconds`, `initial_quota` and `refresh_files`. The two evidence
+files must carry the same trial identity and its independently reviewed
+route, transfer, retention, quota source and UTC reset. Use the existing
+reference template for the reviewed caps and policy fields. The new
+packet still requires independent owner approval.
+
+~~~bash
+offline -m scripts.stage_packet \
+  --reference "$trial" --packet "$scratch/owner-review" \
+  --preview "$work/control/candidate-preview.json" \
+  --settings "$work/control/trial-settings.json" \
+  --route "$work/control/route-and-transfer.json" \
+  --quota "$work/control/quota-policy.json" \
+  --launcher "$source/scripts/run_wp3d_baseline.py"
+~~~
+
+The offline packet builder writes in disposable scratch. For an approved
+launch, keep the exact private packet separate from application write roots
+and use the template's exact path bindings. Changing those bindings requires
+regenerating the packet and approving the new hashes.
+
+The execution-plan digest is the SHA-256 of exact reviewed `plan.json` bytes.
+The V2 identity is the canonical hash of that plan's `comparison` object.
+
+For a **separately approved WP4 live window**, use the module
+`scripts.finalize_wp3d_grant` in the same pinned source and environment.
+The retained operator takes `--plan`, `--template`, `--template-sha256`,
+`--approval`, `--approval-sha256`, `--archive`, `--pilot-support`,
+`--grant`, `--cpuset`, `--initial-key-fd` and `--run-key-fd`. The final
+grant path must be absent at entry. Use its separately approved metadata
+and template hashes and two inherited key descriptors. Static
+source, asset, path, serving and approval checks finish before quota
+observation. The finalizer adds only `initial_quota_sha256` to the immutable
+grant template and starts the retained supervisor within 60 seconds. Keep the
+canonical ledger, one-use application claim and per-slot metadata claims.
+Three repetitions use three grants and register three distinct manifests.
+The offline preview grants no live authority.
+
+### Finish a V2 declaration after registration
+
+Build a one-arm projection to get the candidate's actual manifest and
+artifact bindings. The V2 builder validates those bindings again and checks
+the precollection comparison digest. This example writes a private projection
+and renderer output under scratch.
+
+~~~bash
+offline scripts/build_evaluation_report.py "$candidate_run/manifest.json" \
+  --output-dir "$scratch/candidate-report"
+jq --slurpfile candidate "$scratch/candidate-report/comparison.json" \
+  '.comparison + {candidate: ($candidate[0].runs[0].provenance |
+    {manifest_sha256, artifacts: .artifact_sha256})}' "$reviewed_plan" \
+  > "$scratch/declaration.json"
+offline scripts/build_evaluation_report.py "$baseline" "$candidate_run" \
+  --declaration "$scratch/declaration.json" --output-dir "$scratch/paired"
+offline scripts/render_evaluation_report.py "$scratch/paired/comparison.json" \
+  --output "$scratch/paired/report.html"
+~~~
+
+Inspect pairing status, timing strata and per-metric denominators before
+interpreting the deltas. A fixture candidate paired against an empirical
+baseline is withheld. A changed declaration or mismatched held control also
+withholds pairing. The mock comparison exercises registration and reporting
+and supplies no WP4 effect estimate.
+
+### Prepare the snapshot-bound retrieval component
+
+For the prepared baseline use a separate extraction of the archive named
+in the setup, `wp3d-daily-ceiling/source.tar`, and the same read-only sidecar
+link, offline shell and fresh scratch structure. Verify the archive against
+its packet's checksum manifest and copy `prepared-setup.pending.json` to
+private controls. The prepared runner owns the output leaf. Leave it absent.
+With `--comparison-setup`, omitted parsed paths default under the run leaf.
+The pinned historical runner requires the three explicit overrides shown
+here. The accepted component allocation uses two CPUs, a 4 GiB address-space
+cap, a sampled 1 GiB scratch cap and a 30-minute deadline with 15 seconds of
+interrupt grace. The saved retrieval-call timings exclude initialization,
+evidence normalization and scoring.
+
+~~~bash
+# With the prepared archive as source, and its reviewed setup copy in control.
+offline - "$repo" "$work/control/prepared-setup.json" "$scratch" "$support" <<'PY'
+import os
+import sys
+from pathlib import Path
+repo, setup, scratch, support = map(Path, sys.argv[1:])
+assert not (scratch / "retrieval").exists()
+cpus = ",".join(map(str, sorted(os.sched_getaffinity(0))[:2]))
+assert len(cpus.split(",")) == 2
+cmd = [
+    "taskset", "-c", cpus, "prlimit", "--as=4294967296:4294967296",
+    "timeout", "--signal=INT", "--kill-after=15s", "30m",
+    sys.executable, "-B", "-c",
+    """
+import sys
+from pathlib import Path
+from scripts.run_wp3d_baseline import SCRATCH_BYTES, load_pilot_support
+from scripts.evaluate import main
+support, scratch = map(Path, sys.argv[1:3])
+watch = load_pilot_support(support).start_scratch_watch(scratch, SCRATCH_BYTES)
+try:
+    raise SystemExit(main(sys.argv[3:]))
+finally:
+    watch.set()
+""", str(support), str(scratch), "retrieval",
+    "--storage-dir", str(repo / "storage"),
+    "--embedder-model-path", str(repo / "models/all-MiniLM-L6-v2"),
+    "--comparison-setup", str(setup), "--mode", "both", "--no-render-html",
+    "--analyst-variant", "legacy_vector_context", "--visualizer-variant", "optimized",
+    "--analyst-reranker-mode", "disabled",
+    "--parsed-pdfs-dir", str(scratch / "parsed_pdfs"),
+    "--parsed-images-dir", str(scratch / "parsed_images"),
+    "--parsed-texts-dir", str(scratch / "parsed_texts"),
+    "--output-dir", str(scratch / "retrieval"),
+]
+os.execvp(cmd[0], cmd)
+PY
+~~~
+
+A successful registered run can return exit status 1 when cases miss their
+thresholds. Check its completed manifest and per-case outcomes. Keep this
+component and the two saved model-only streams on their own measurement
+boundaries. The saved streams report first visible chunk and total stream
+duration. Token-level timing was unavailable.
+
+## Declare a controlled comparison
 
 The `evaluation-comparison-declaration-v2` input can reuse a completed
 immutable full baseline for a workflow-code or retrieval-configuration
@@ -415,6 +673,71 @@ to follow the private review steps below.
    denominator. Use `scripts/evaluate.py tasks --read-run RUN_DIR` to verify
    and recompute native task checks from applicable saved inputs. Give an
    edited rubric or assessment a fresh identity and destination.
+
+### Replay a completed episode and an unscorable case
+
+Use the `offline` shell above and the registered Trial 1 path in
+`baseline`. The private accepted summary maps task turn IDs to saved
+locators. A native replay includes unscorable outcomes, and the locator
+reader verifies each corresponding delivery and execution.
+
+~~~bash
+offline scripts/evaluate.py tasks --read-run "$baseline" > "$scratch/native.json"
+offline scripts/build_evaluation_report.py "$baseline" --output-dir "$scratch/baseline"
+summary="$ev/wp3d-baseline-review/20261210-5g/baseline_summary.json"
+for turn in explain-to-map.t1 explain-to-map.t2 explain-to-map.t3 local-explanation.t1; do
+  locator="$(jq -er --arg turn "$turn" '
+    .trials[] | select(.trial == "trial-01") | .turns[] |
+    select(.id == $turn) | .locator
+  ' "$summary")"
+  offline - "$baseline" "$locator" > "$scratch/$turn.private.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+from backend.evaluation.saved_run_report import review_saved_case
+print(json.dumps(review_saved_case(Path(sys.argv[1]), sys.argv[2]), indent=2))
+PY
+done
+jq '.task_results[] | select(.task_id == "local-explanation")' "$scratch/native.json"
+~~~
+
+The episode resolves three submissions with their actual antecedents and
+branches. Trial 1's `local-explanation` is unscorable in the native task
+summary. The original observation and unavailable semantic grades remain
+inspectable. For the separate 4 GiB interruption, use the original 4 GiB
+source archive named by its plan and read the private checkpoint:
+
+~~~bash
+offline scripts/evaluate.py tasks --read-run \
+  "$ev/wp3d-baseline-execution/20261210-proposed/trial-01/execution-evidence/trial-01" \
+  > "$scratch/interrupted.json"
+jq '{registered, collection_status, tasks, turns}' "$scratch/interrupted.json"
+~~~
+
+The interruption has no registered manifest or registered case locator.
+Keep both raw case lookups and checkpoint replays under private scratch.
+
+### Use the private semantic worksheet
+
+Find the retained pre-judge worksheet from the private evaluation data
+index. Copy its structure into the selected comparison's private review
+folder. Use one sheet for the selected cases across both arms. Pre-fill
+the run and turn, branch, delivery and admitted-evidence digests,
+eligibility and reason, and link the frozen rubric. Read those fields
+through the verified case locator. Keep the judgment, decisive evidence,
+reviewer and UTC timestamp blank until review. Preserve the independent
+owner pass before revealing automated verdicts where possible. Record
+later AI-assisted decisions and attributable owner confirmations in
+separate columns with provenance.
+
+Use reviewed essential-point checks for completeness and selected reviewed
+claims against exact admitted context for faithfulness. Use targeted
+relevance, pedagogy and graph review with the frozen criteria. Reviewed
+continuity can support bounded use. Preserve coverage and the native
+graph checks. The paid pilot's unsupported automated grades and
+single-character rationale placeholders remain diagnostic. The numerical
+explanation validation change is deferred until a concrete comparison
+needs it. Keep raw application and judge outputs and the worksheet local.
 
 The default generated suite uses `prior-delivery-v5` for
 `explain-to-map.t3`. A private v5 suite can supply reviewed

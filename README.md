@@ -99,7 +99,8 @@ Retrospective semantic assessment uses saved application artifacts and
 `python -m backend.evaluation.semantic_pilot`. The command supports local
 fixture replay and a separately approved hosted pilot for the ten pinned
 Trial 2 selections. The hosted pilot uses its own private resumable ledger.
-[Full baseline and replay](docs/full_evaluation_report_runbook.md#full-wp3d-learner-baseline)
+[Full baseline and replay](docs/full_evaluation_report_runbook.md#full-wp3d-learner-baseline) ·
+[Offline candidate preparation and pairing](docs/full_evaluation_report_runbook.md#prepare-an-analyst-retrieval-candidate-offline)
 The `tasks` command runs the 12-task, 20-submit scripted learner suite without
 provider calls. Learner fallback checks distinguish verified empty results from
 reviewed inadequate evidence. Use `python scripts/evaluate.py tasks --read-run RUN_DIR`

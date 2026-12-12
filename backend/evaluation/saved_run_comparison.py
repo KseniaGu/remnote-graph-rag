@@ -98,7 +98,16 @@ def _prepared_ids(value):
 
 
 def _declaration_plan(declaration):
-    kind = declaration.get("kind")
+    if "candidate" not in declaration:
+        raise ValueError("invalid registered comparison declaration")
+    return comparison_plan_sha256(
+        {key: value for key, value in declaration.items() if key != "candidate"}
+    )
+
+
+def comparison_plan_sha256(plan):
+    """Validate and bind the V2 declaration before the candidate is registered."""
+    kind = plan.get("kind")
     selection = "candidate_task_ids" if kind == "runtime" else "candidate_cases"
     expected = {
         "schema_version",
@@ -108,21 +117,20 @@ def _declaration_plan(declaration):
         selection,
         "treatment",
         "baseline",
-        "candidate",
     }
-    if set(declaration) != expected or kind not in ("runtime", "retrieval"):
+    if (
+        set(plan) != expected
+        or plan["schema_version"] != DECLARATION_VERSION
+        or kind not in ("runtime", "retrieval")
+    ):
         raise ValueError("invalid registered comparison declaration")
-    treatment, question = declaration["treatment"], declaration["question"]
-    selected = (
-        declaration[selection]
-        if kind == "runtime"
-        else _prepared_ids(declaration[selection])
-    )
+    treatment, question = plan["treatment"], plan["question"]
+    selected = plan[selection] if kind == "runtime" else _prepared_ids(plan[selection])
     if (
         not isinstance(question, str)
         or not question.strip()
         or not (_ordered_ids(selected) if kind == "runtime" else selected)
-        or not _digest(declaration["contract_sha256"])
+        or not _digest(plan["contract_sha256"])
         or not isinstance(treatment, dict)
         or set(treatment) != {"field", "left", "right"}
         or treatment["field"] not in TREATMENTS
@@ -132,9 +140,7 @@ def _declaration_plan(declaration):
         or treatment["left"] == treatment["right"]
     ):
         raise ValueError("invalid registered comparison plan")
-    return content_sha256(
-        {key: declaration[key] for key in declaration if key != "candidate"}
-    )
+    return content_sha256(plan)
 
 
 def _verified_route(value):

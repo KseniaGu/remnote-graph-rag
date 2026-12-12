@@ -1,4 +1,4 @@
-"""Launch the single reviewed WP3D generated arm or preview its settings offline."""
+"""Preview or collect one approved baseline or Analyst retrieval candidate."""
 
 import argparse
 import hashlib
@@ -27,6 +27,8 @@ from backend.evaluation.request_guard import EvaluationGuard, EvaluationGuardUna
 from backend.utils.evaluation_transfer import TransferPolicy
 
 BASE = "cfa1d29c97efbbbacd241d58fde73bc45205951d"
+BASELINE_PLAN = "wp3d-full-baseline-plan-v1"
+CANDIDATE_PLAN = "wp3d-analyst-candidate-plan-v1"
 MODEL = "nvidia/nemotron-3.5-super-vl:free"
 UPSTREAM = "nvidia"
 ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
@@ -76,6 +78,11 @@ LOCAL_ENV = {
     "OMP_NUM_THREADS": "2",
     "MKL_NUM_THREADS": "2",
 }
+
+EVIDENCE_SEMANTICS = content_sha256(
+    ["reflex-finalized", "response-bound", "semantic-inputs-v1"]
+)
+ROUTING_POLICY = content_sha256([ENDPOINT, MODEL, UPSTREAM, "fixed-no-fallback"])
 
 
 def require(condition, reason):
@@ -219,7 +226,7 @@ def load_pilot_support(path):
     return support
 
 
-def suite_selection():
+def suite_selection(task_ids=None):
     from backend.evaluation.learner_tasks import (
         GENERATED_BRANCH_POLICY,
         load_task_suite,
@@ -230,13 +237,70 @@ def suite_selection():
         update={"branch_policy": GENERATED_BRANCH_POLICY}
     )
     tasks = [task.id for task in suite.tasks]
-    turns = [turn.id for task in suite.tasks for turn in task.turns]
-    require(len(tasks) == 12 and len(turns) == 20, "expected the full v5 learner suite")
+    require(
+        len(tasks) == 12 and sum(len(task.turns) for task in suite.tasks) == 20,
+        "expected the full v5 learner suite",
+    )
+    if task_ids is not None:
+        require(
+            isinstance(task_ids, list)
+            and bool(task_ids)
+            and [task for task in tasks if task in task_ids] == task_ids,
+            "select whole tasks in suite order",
+        )
+        tasks = task_ids
     return suite, {
         "contract_sha256": contract_digest(suite),
         "tasks": tasks,
-        "turns": turns,
+        "turns": [
+            turn.id for task in suite.tasks if task.id in tasks for turn in task.turns
+        ],
     }
+
+
+def reviewed_selection(plan):
+    """Bind the whole-task scope and the candidate's separate comparison identity."""
+    candidate = plan.get("schema_version") == CANDIDATE_PLAN
+    require(
+        plan.get("schema_version") in (BASELINE_PLAN, CANDIDATE_PLAN)
+        and candidate == ("comparison" in plan)
+        and plan.get("status") == "reviewed"
+        and plan.get("caps") == CAPS,
+        "expected the reviewed application plan and limits",
+    )
+    comparison = plan.get("comparison")
+    require(not candidate or isinstance(comparison, dict), "invalid comparison plan")
+    task_ids = comparison.get("candidate_task_ids") if candidate else None
+    require(not candidate or isinstance(task_ids, list), "candidate needs whole tasks")
+    suite, selection = suite_selection(task_ids)
+    diagnostic_turns = [turn for turn in DIAGNOSTIC_TURNS if turn in selection["turns"]]
+    require(
+        selection == plan.get("selection")
+        and plan.get("capture_turn_ids") == selection["turns"]
+        and plan.get("diagnostic_turn_ids") == diagnostic_turns,
+        "approved task selection or capture differs",
+    )
+    if not candidate:
+        return suite, selection, None
+
+    from backend.evaluation.saved_run_comparison import comparison_plan_sha256
+
+    try:
+        comparison_sha = comparison_plan_sha256(comparison)
+    except ValueError as exc:
+        raise EvaluationGuardUnavailable("invalid candidate comparison plan") from exc
+    retrieval = plan["effective_controls"]["retrieval_configuration"]
+    require(
+        comparison["kind"] == "runtime"
+        and comparison["contract_sha256"] == selection["contract_sha256"]
+        and comparison["treatment"]["field"] == "retrieval_configuration"
+        and comparison["treatment"]["right"] == content_sha256(retrieval)
+        and retrieval["analyst_variant"] == "optimized"
+        and retrieval["visualizer_variant"] == "optimized"
+        and retrieval["reranker"] == "disabled",
+        "comparison treatment differs from the approved Analyst settings",
+    )
+    return suite, selection, comparison_sha
 
 
 def source_controls(archive):
@@ -385,8 +449,10 @@ def verify_assets(assets):
     }
 
 
-def draft_inputs(pilot_plan, support_path, archive, postprocess, transfer_policy):
-    suite, selection = suite_selection()
+def draft_inputs(
+    pilot_plan, support_path, archive, postprocess, transfer_policy, task_ids=None
+):
+    suite, selection = suite_selection(task_ids)
     historical = json.loads(pilot_plan.read_bytes())
     assets = historical["assets"] | {
         "postprocess_path": str(postprocess),
@@ -399,7 +465,7 @@ def draft_inputs(pilot_plan, support_path, archive, postprocess, transfer_policy
         },
     }
     return suite, {
-        "schema_version": "wp3d-full-baseline-plan-v1",
+        "schema_version": BASELINE_PLAN if task_ids is None else CANDIDATE_PLAN,
         "status": "draft",
         "selection": selection,
         "caps": CAPS,
@@ -411,7 +477,9 @@ def draft_inputs(pilot_plan, support_path, archive, postprocess, transfer_policy
         "pilot_support_sha256": digest(support_path),
         "ledger_path": historical["quota_requirements"]["ledger_path"],
         "capture_turn_ids": selection["turns"],
-        "diagnostic_turn_ids": list(DIAGNOSTIC_TURNS),
+        "diagnostic_turn_ids": [
+            turn for turn in DIAGNOSTIC_TURNS if turn in selection["turns"]
+        ],
         "serving_evidence_policy": FIXED_ROUTE_EVIDENCE_POLICY,
         "authorization_evidence": None,
         "transfer_policy_path": str(transfer_policy),
@@ -419,7 +487,98 @@ def draft_inputs(pilot_plan, support_path, archive, postprocess, transfer_policy
     }
 
 
-def preparation(support, assets, scratch, key, diagnostics, *, preview=False):
+def capture_contract():
+    from backend.evaluation.task_web_fixture import PUBLIC_WEB_FIXTURE_SHA256
+
+    return content_sha256(
+        ["wp3d-full-v1", "separate-finalized-fields-v1", PUBLIC_WEB_FIXTURE_SHA256]
+    )
+
+
+def analyst_comparison_plan(draft, baseline, question):
+    """Bind the candidate against verified saved artifacts without running the baseline."""
+    from backend.evaluation.saved_run_comparison import (
+        APPLICATION_ARTIFACTS,
+        DECLARATION_VERSION,
+        _binding,
+    )
+    from backend.evaluation.saved_run_report import _load_run
+
+    require(private(baseline, directory=True), "baseline must be a private run")
+    source = {}
+    run = _load_run(baseline, comparison_source=source)
+    original = source["manifest"]
+    provenance = run["provenance"]
+    _, full = suite_selection()
+    require(
+        provenance["kind"] == "live"
+        and provenance["status"] == "completed"
+        and not provenance["comparison_fixture"]
+        and provenance["contract_sha256"] == full["contract_sha256"]
+        and original.get("planned_task_ids") == full["tasks"]
+        and original.get("planned_turn_ids") == full["turns"]
+        and APPLICATION_ARTIFACTS <= original.get("artifact_sha256", {}).keys()
+        and "canonical_artifact_digest_mismatch" not in run["diagnostics"],
+        "expected the registered full v5 application baseline",
+    )
+    left = original["baseline_controls"]
+    right = draft["effective_controls"]
+    require(
+        left["retrieval_configuration"]["analyst_variant"] == "legacy_vector_context"
+        and left["retrieval_configuration"]["visualizer_variant"] == "optimized"
+        and left["retrieval_configuration"]["reranker"] == "inactive"
+        and all(left[key] == value for key, value in draft["asset_controls"].items())
+        and all(
+            left["workflow_code"][key] == draft["workflow_code"][key]
+            for key in ("runtime_sha256", "lock_sha256")
+        )
+        and all(
+            left[key] == draft[key]
+            for key in (
+                "transfer_policy_sha256",
+                "role_serving",
+                "serving_evidence_policy",
+            )
+        )
+        and left["model_admission"] == right["model_admission"]
+        and left["capture_contract"] == capture_contract()
+        and all(
+            original["comparison_controls"][key] == right[key]
+            for key in ("prompts", "tools", "verified_storage_manifest_sha256")
+        )
+        and all(
+            original["comparison_controls"][field] == expected
+            for field, expected in {
+                "environment": content_sha256(draft["environment"]),
+                "evidence_semantics": EVIDENCE_SEMANTICS,
+                "routing_policy": ROUTING_POLICY,
+                "branch_policy": content_sha256("prior-delivery-v5"),
+                "cache_state": "warm",
+                "timing_boundary": "reflex_application",
+                "offered_concurrency": CAPS["offered_concurrency"],
+            }.items()
+        )
+        and original["retrieval_diagnostics"]["turn_ids"] == sorted(DIAGNOSTIC_TURNS),
+        "candidate does not match the baseline outside the Analyst treatment",
+    )
+    return {
+        "schema_version": DECLARATION_VERSION,
+        "kind": "runtime",
+        "question": question,
+        "contract_sha256": full["contract_sha256"],
+        "candidate_task_ids": draft["selection"]["tasks"],
+        "treatment": {
+            "field": "retrieval_configuration",
+            "left": content_sha256(left["retrieval_configuration"]),
+            "right": content_sha256(right["retrieval_configuration"]),
+        },
+        "baseline": _binding(provenance),
+    }
+
+
+def preparation(
+    support, assets, scratch, key, diagnostics, candidate=False, *, preview=False
+):
     from backend.configs.paths import PathSettings
     from backend.configs.search import KnowledgeGraphSearchSettings
     from backend.configs.storage import LocalStorageSettings, StorageSettings
@@ -435,7 +594,13 @@ def preparation(support, assets, scratch, key, diagnostics, *, preview=False):
     encoder_path = Path(assets["embedder_model_path"])
     if preview:
         indexer = SimpleNamespace(
-            path_settings=PathSettings(_env_file=None, local_storage_dir=storage_path),
+            path_settings=PathSettings(
+                _env_file=None,
+                local_storage_dir=storage_path,
+                parsed_pdfs_dir=scratch / "parsed_pdfs",
+                parsed_images_dir=scratch / "parsed_images",
+                parsed_texts_dir=scratch / "parsed_texts",
+            ),
             kg_search_settings=KnowledgeGraphSearchSettings(_env_file=None),
             get_retriever=lambda _: object(),
         )
@@ -449,6 +614,13 @@ def preparation(support, assets, scratch, key, diagnostics, *, preview=False):
             and indexer.path_settings.local_storage_dir.resolve()
             == storage_path.resolve(),
             "loaded storage or query encoder differs from the verified assets",
+        )
+    if candidate:
+        indexer.kg_search_settings = indexer.kg_search_settings.model_copy(
+            update={
+                "analyst_retrieval_mode": "optimized",
+                "analyst_reranker_mode": "disabled",
+            }
         )
     models, limits = support.settings(MODEL, key, encoder_path)
     storage = LocalStorageSettings(_env_file=None, storage_path=storage_path)
@@ -486,10 +658,11 @@ def preparation(support, assets, scratch, key, diagnostics, *, preview=False):
     )
     require(
         controls["retrieval_configuration"]["analyst_variant"]
-        == "legacy_vector_context"
+        == ("optimized" if candidate else "legacy_vector_context")
         and controls["retrieval_configuration"]["visualizer_variant"] == "optimized"
-        and controls["retrieval_configuration"]["reranker"] == "inactive",
-        "prepared retrieval defaults differ",
+        and controls["retrieval_configuration"]["reranker"]
+        == ("disabled" if candidate else "inactive"),
+        "prepared retrieval settings differ",
     )
     require(
         wire.keys() == support.ROLE_CAPS.keys()
@@ -695,24 +868,17 @@ def collect(args):
     from backend.evaluation.application_delivery import run_reflex_task_benchmark
     from backend.evaluation.evaluation_reporting import TASK_RUN_CHECKPOINT, _write_json
     from backend.evaluation.task_benchmark import GeneratedTaskSetup
-    from backend.evaluation.task_web_fixture import PUBLIC_WEB_FIXTURE_SHA256
     from backend.utils.chat_limits import bind_evaluation_budget
 
     plan, plan_sha = read_private(args.plan)
-    suite, selection = suite_selection()
+    suite, selection, comparison_sha = reviewed_selection(plan)
     key = os.environ.get("OPENROUTER_API_KEY")
     require(
         key and not os.environ.get("OFFLINE_NETWORK_LOG"),
         "no live credential/grant environment",
     )
     require(
-        plan["schema_version"] == "wp3d-full-baseline-plan-v1"
-        and plan["status"] == "reviewed"
-        and plan.get("caps") == CAPS
-        and selection == plan["selection"]
-        and plan["capture_turn_ids"] == selection["turns"]
-        and plan["diagnostic_turn_ids"] == list(DIAGNOSTIC_TURNS)
-        and plan["workflow_code"] == source_controls(args.archive)
+        plan["workflow_code"] == source_controls(args.archive)
         and plan["environment"] == environment()
         and plan["pilot_support_sha256"] == digest(args.pilot_support),
         "approved source, task selection, capture or runtime environment differs",
@@ -825,7 +991,12 @@ def collect(args):
                 "initial quota and ledger cannot cover the full allowance",
             )
             indexer, wrapper, limits, loaded = preparation(
-                support, plan["assets"], args.scratch, key, plan["diagnostic_turn_ids"]
+                support,
+                plan["assets"],
+                args.scratch,
+                key,
+                plan["diagnostic_turn_ids"],
+                comparison_sha is not None,
             )
             require(
                 all(plan[field] == value for field, value in loaded.items()),
@@ -837,28 +1008,18 @@ def collect(args):
                 "serving_evidence_policy": plan["serving_evidence_policy"],
                 "role_serving": plan["role_serving"],
                 "transfer_policy_sha256": transfer_policy.sha256,
-                "capture_contract": content_sha256(
-                    [
-                        "wp3d-full-v1",
-                        "separate-finalized-fields-v1",
-                        PUBLIC_WEB_FIXTURE_SHA256,
-                    ]
-                ),
+                "capture_contract": capture_contract(),
             }
             controls = dict(loaded["effective_controls"])
             for field in ("model_admission", "retrieval_configuration"):
                 baseline[field] = controls.pop(field)
             setup = GeneratedTaskSetup(
                 **controls,
-                comparison_plan_sha256=plan_sha,
+                comparison_plan_sha256=comparison_sha or plan_sha,
                 storage_backend="local",
                 environment=content_sha256(plan["environment"]),
-                evidence_semantics=content_sha256(
-                    ["reflex-finalized", "response-bound", "semantic-inputs-v1"]
-                ),
-                routing_policy=content_sha256(
-                    [ENDPOINT, MODEL, UPSTREAM, "fixed-no-fallback"]
-                ),
+                evidence_semantics=EVIDENCE_SEMANTICS,
+                routing_policy=ROUTING_POLICY,
                 cache_state="warm",
                 timing_boundary="reflex_application",
                 task_ids=selection["tasks"],
@@ -913,6 +1074,11 @@ def collect(args):
                 receipt = {
                     "grant_sha256": grant_sha,
                     "plan_sha256": plan_sha,
+                    **(
+                        {"comparison_plan_sha256": comparison_sha}
+                        if comparison_sha is not None
+                        else {}
+                    ),
                     "verified_prefix_artifacts": {
                         name: digest(output / name)
                         for name in (
@@ -957,6 +1123,9 @@ def main(argv=None):
             command.add_argument(f"--{field}", type=Path, required=True)
     for field in ("pilot-plan", "postprocess", "transfer-policy"):
         modes.choices["preview"].add_argument(f"--{field}", type=Path, required=True)
+    modes.choices["preview"].add_argument("--baseline-run", type=Path)
+    modes.choices["preview"].add_argument("--candidate-task", action="append")
+    modes.choices["preview"].add_argument("--question")
     for field in ("plan", "grant"):
         modes.choices["collect"].add_argument(f"--{field}", type=Path, required=True)
     modes.choices["collect"].add_argument("--grant-sha256", required=True)
@@ -990,12 +1159,18 @@ def main(argv=None):
         and not os.environ.get("OPENROUTER_API_KEY"),
         "preview requires the offline guard and no real credential",
     )
+    require(
+        len({bool(args.baseline_run), bool(args.candidate_task), bool(args.question)})
+        == 1,
+        "candidate preview requires a baseline, ordered whole tasks and a question",
+    )
     _, draft = draft_inputs(
         args.pilot_plan,
         args.pilot_support,
         args.archive,
         args.postprocess,
         args.transfer_policy,
+        args.candidate_task,
     )
     support = load_pilot_support(args.pilot_support)
     ledger = args.scratch / "preview-ledger.json"
@@ -1020,11 +1195,18 @@ def main(argv=None):
             args.scratch,
             "offline-placeholder",
             draft["diagnostic_turn_ids"],
+            args.candidate_task is not None,
             preview=True,
         )
         require(not any(guard.provenance().values()), "preview reserved a dispatch")
         draft["role_serving"] = fixed_role_serving(loaded["wire"])
-        print(json.dumps(draft | loaded, indent=2, ensure_ascii=False))
+        draft.update(loaded)
+        if args.baseline_run is not None:
+            draft["comparison"] = analyst_comparison_plan(
+                draft, args.baseline_run, args.question
+            )
+            reviewed_selection(draft | {"status": "reviewed"})
+        print(json.dumps(draft, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":
