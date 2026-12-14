@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from backend.configs.constants import ENV_PATH
@@ -91,6 +91,9 @@ class KnowledgeGraphSearchSettings(BaseSettings):
     visualizer_allow_synthetic_edges: bool = True
     visualizer_synthetic_edge_limit: int = 6
     visualizer_anchor_source_filter: bool = True
+    visualizer_source_linked_focus: bool = Field(
+        False, exclude_if=lambda enabled: not enabled
+    )
     visualizer_include_isolated_nodes: bool = False
     visualizer_synthetic_edge_label: str = "RELATED_TO"
     visualizer_show_chunks: bool = False

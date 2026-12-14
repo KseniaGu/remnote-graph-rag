@@ -9,6 +9,7 @@ from dataclasses import field as dataclass_field
 from time import monotonic
 from uuid import uuid4
 
+from backend.configs.constants import RETRIEVER_FAILURE_REASONS
 from backend.configs.enums import LLMProviderType
 from backend.utils.chat_limits import ChatTurnContext, observed_token_count
 from backend.utils.chat_metrics import metrics
@@ -22,31 +23,36 @@ _EXPECTED_REJECTIONS = {
     "global_chat_busy",
     "message_too_long",
 }
-_SAFE_REASONS = _EXPECTED_REJECTIONS | {
-    "success",
-    "cancelled",
-    "workflow_timeout",
-    "workflow_interrupted",
-    "workflow_incomplete",
-    "workflow_error",
-    "recursion_limit",
-    "quota_storage_unavailable",
-    "workflow_budget",
-    "ollama_daily_limit",
-    "tavily_limit",
-    "chat_limit",
-    "chat_error",
-    "workflow_initialization_unavailable",
-    "ai_service_unavailable",
-    "ai_service_capacity",
-    "ai_service_configuration",
-    "ai_request_rejected",
-    "ai_response_invalid",
-    "knowledge_base_unavailable",
-    "web_search_unavailable",
-    "web_search_capacity",
-}
-_EXCLUDED = {"rejected", "no_results", "out_of_scope", "cancelled"}
+_SAFE_REASONS = (
+    _EXPECTED_REJECTIONS
+    | RETRIEVER_FAILURE_REASONS
+    | {
+        "success",
+        "clarification_required",
+        "cancelled",
+        "workflow_timeout",
+        "workflow_interrupted",
+        "workflow_incomplete",
+        "workflow_error",
+        "recursion_limit",
+        "quota_storage_unavailable",
+        "workflow_budget",
+        "ollama_daily_limit",
+        "tavily_limit",
+        "chat_limit",
+        "chat_error",
+        "workflow_initialization_unavailable",
+        "ai_service_unavailable",
+        "ai_service_capacity",
+        "ai_service_configuration",
+        "ai_request_rejected",
+        "ai_response_invalid",
+        "knowledge_base_unavailable",
+        "web_search_unavailable",
+        "web_search_capacity",
+    }
+)
+_EXCLUDED = {"rejected", "no_results", "out_of_scope", "cancelled", "limitation"}
 _SUCCESS = {"answer", "graph"}
 _OUTCOMES = (
     _EXCLUDED | _SUCCESS | {"empty", "error", "interrupted", "incomplete", "timeout"}
@@ -146,6 +152,8 @@ class SubmitObservation:
             outcome = "error"
         if outcome in _SUCCESS:
             eligibility = "eligible_success"
+        elif outcome == "limitation" and reason in RETRIEVER_FAILURE_REASONS:
+            eligibility = "service_failure"
         else:
             eligibility = "excluded" if outcome in _EXCLUDED else "service_failure"
         origin = self.origin

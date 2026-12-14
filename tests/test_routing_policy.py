@@ -129,8 +129,8 @@ def test_invalid_retrieval_policy_fails_before_tools():
         )
     )
     workflow.call_tools = AsyncMock(return_value={})
-    with pytest.raises(AIResponseInvalid):
-        asyncio.run(workflow.retriever_node(State(request_scope="ambiguous")))
+    result = asyncio.run(workflow.retriever_node(State(request_scope="ambiguous")))
+    assert result["retrieval_status"] == "invalid_model_output"
     workflow.call_tools.assert_not_awaited()
 
 
@@ -432,19 +432,14 @@ def test_retriever_checks_policy_before_invoking_tools(scope, policy, topics, al
             "search_knowledge_base": "RETRIEVER RESULTS:\n[SOURCE] (Score: 0.9) evidence"
         }
     )
+    result = asyncio.run(
+        workflow.retriever_node(State(request_scope=scope, routing_validated=True))
+    )
     if allowed:
-        result = asyncio.run(
-            workflow.retriever_node(State(request_scope=scope, routing_validated=True))
-        )
         assert result["retrieval_status"] == "adequate"
         workflow.call_tools.assert_awaited_once()
     else:
-        with pytest.raises(AIResponseInvalid):
-            asyncio.run(
-                workflow.retriever_node(
-                    State(request_scope=scope, routing_validated=True)
-                )
-            )
+        assert result["retrieval_status"] == "invalid_model_output"
         workflow.call_tools.assert_not_awaited()
 
 
@@ -522,6 +517,6 @@ def test_broad_search_rejects_unvalidated_in_scope():
         )
     )
     workflow.call_tools = AsyncMock()
-    with pytest.raises(AIResponseInvalid):
-        asyncio.run(workflow.retriever_node(State(request_scope="in_scope")))
+    result = asyncio.run(workflow.retriever_node(State(request_scope="in_scope")))
+    assert result["retrieval_status"] == "invalid_model_output"
     workflow.call_tools.assert_not_awaited()

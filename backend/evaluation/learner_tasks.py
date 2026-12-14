@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from pydantic import Field, JsonValue, ValidationError, model_validator
 
+from backend.configs.constants import RETRIEVER_FAILURE_REASONS
 from backend.evaluation.runtime_evaluation import (
     CheckResult,
     GraphObservation,
@@ -889,6 +890,18 @@ def score_turn(
     )
     if delivery_error(observation):
         add("delivery", "terminal_delivery_error", "fail", basis="presentation")
+    elif captured and response and response.agent == "system":
+        measurement = record.provenance.get("application_measurement")
+        if isinstance(measurement, dict) and measurement.get("outcome") == "limitation":
+            reason = measurement.get("reason")
+            if isinstance(reason, str) and reason in RETRIEVER_FAILURE_REASONS:
+                add(
+                    "delivery",
+                    "retrieval_failure_notice",
+                    "fail",
+                    reason,
+                    basis="presentation",
+                )
     if branch and branch.permitted_statements:
         statements = response_statements(response) if response else []
         add(

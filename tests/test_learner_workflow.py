@@ -138,7 +138,7 @@ def test_retrieval_assessment_preserves_visualizer_result_for_terminal_handling(
 ):
     assert (
         LearnerWorkflow._assess_retrieval_results(
-            {"get_subgraphs_to_visualize": ([], [], ["BERT"])}
+            {"get_subgraphs_to_visualize": {"queries": ["BERT"], "graph": None}}
         )
         == "adequate"
     )
@@ -433,14 +433,15 @@ def test_topic_mismatch_graph_trajectory_uses_web_and_five_logical_calls() -> No
 
 def test_web_no_relevant_info_graph_trajectory_never_invokes_analyst() -> None:
     roles = []
+    query = "EAGLT speculative decoding"
 
     async def call_model(_messages, role_type, **kwargs):
         roles.append(role_type)
         if role_type == ModelRoleType.orchestrator:
             return RoutingDecision(
-                request_scope="ambiguous",
+                request_scope="in_scope",
                 next_step="retriever",
-                reasoning="Unknown technical-looking term.",
+                reasoning="The request specifies a technical domain.",
             )
         if role_type == ModelRoleType.retriever:
             return AIMessage(
@@ -449,7 +450,7 @@ def test_web_no_relevant_info_graph_trajectory_never_invokes_analyst() -> None:
                     {
                         "name": "search_knowledge_base",
                         "args": {
-                            "queries": ["EAGLT"],
+                            "queries": [query],
                             "topic_policy": "named",
                             "required_topics": [["EAGLT"]],
                         },
@@ -467,7 +468,7 @@ def test_web_no_relevant_info_graph_trajectory_never_invokes_analyst() -> None:
                 tool_calls=[
                     {
                         "name": "deep_web_research",
-                        "args": {"topic": "EAGLT"},
+                        "args": {"topic": query},
                         "id": "research-1",
                         "type": "tool_call",
                     }
@@ -489,7 +490,13 @@ def test_web_no_relevant_info_graph_trajectory_never_invokes_analyst() -> None:
 
     graph = make_mocked_runtime_graph(call_model, call_tools)
     result = asyncio.run(
-        graph.ainvoke({"messages": [HumanMessage(content="Tell me about EAGLT")]})
+        graph.ainvoke(
+            {
+                "messages": [
+                    HumanMessage(content="What is EAGLT in speculative decoding?")
+                ]
+            }
+        )
     )
 
     assert roles == [
@@ -517,8 +524,9 @@ def test_visualizer_node_returns_terminal_empty_signal_for_empty_graph_result() 
 
     result = asyncio.run(workflow.visualizer_node(state))
 
-    assert "visual_artifacts" not in result
-    assert result["context"] == VISUALIZATION_EMPTY_CONTEXT
+    assert result["visual_artifacts"] == []
+    assert result["context"] == ""
+    assert result["retrieval_limitation"] == "graph_unavailable"
 
 
 def test_kb_search_tool_can_use_optimized_analyst_pipeline() -> None:

@@ -11,13 +11,22 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langgraph.errors import GraphInterrupt, GraphRecursionError
 from pydantic import ValidationError
 
-from backend.configs.constants import RECURSION_LIMIT, VISUALIZATION_EMPTY_CONTEXT
+from backend.configs.constants import (
+    RECURSION_LIMIT,
+    RETRIEVER_FAILURE_REASONS,
+    VISUALIZATION_EMPTY_CONTEXT,
+)
 from backend.configs.enums import WorkflowEventType
 from backend.configs.messages import (
     ERROR_RECURSION_LIMIT,
     ERROR_WORKFLOW_FAILED,
     FALLBACK_ALL_SOURCES_EXHAUSTED,
+    FALLBACK_CLARIFICATION_REQUIRED,
     FALLBACK_DEFAULT,
+    FALLBACK_GROUNDED_MAP_LOOKUP_FAILED,
+    FALLBACK_GROUNDED_MAP_UNAVAILABLE,
+    FALLBACK_LOCAL_LOOKUP_FAILED,
+    FALLBACK_LOCAL_ONLY_MISS,
     FALLBACK_NO_RESULTS,
     FALLBACK_OUT_OF_SCOPE,
     FALLBACK_VISUALIZATION_FAILED,
@@ -97,6 +106,10 @@ def _turn_outcome(state: dict, *, answer: bool, graph: bool) -> TurnOutcome:
         return "graph"
     if state.get("request_scope") == "out_of_scope":
         return "out_of_scope"
+    if state.get("retrieval_limitation") == "local_only_miss":
+        return "no_results"
+    if state.get("retrieval_limitation"):
+        return "limitation"
     context = str(state.get("context", ""))
     if (
         state.get("sources_exhausted")
@@ -164,6 +177,17 @@ class ReflexLearnerWorkflow:
         """Returns a user-facing fallback selected from explicit workflow state."""
         if final_state.get("request_scope") == "out_of_scope":
             return FALLBACK_OUT_OF_SCOPE
+        limitation = final_state.get("retrieval_limitation")
+        if limitation == "clarification_required":
+            return FALLBACK_CLARIFICATION_REQUIRED
+        if limitation == "lookup_failed":
+            return FALLBACK_LOCAL_LOOKUP_FAILED
+        if limitation == "local_only_miss":
+            return FALLBACK_LOCAL_ONLY_MISS
+        if limitation == "graph_unavailable":
+            if final_state.get("retrieval_status") in RETRIEVER_FAILURE_REASONS:
+                return FALLBACK_GROUNDED_MAP_LOOKUP_FAILED
+            return FALLBACK_GROUNDED_MAP_UNAVAILABLE
         if final_state.get("sources_exhausted"):
             return FALLBACK_ALL_SOURCES_EXHAUSTED
 
@@ -184,6 +208,23 @@ class ReflexLearnerWorkflow:
             else:
                 langchain_messages.append(AIMessage(content=msg["content"]))
         return langchain_messages
+
+    def _initial_turn_state(
+        self, user_message: str, message_history: list[dict], session_summary: str
+    ) -> dict:
+        return {
+            "messages": [
+                *self._convert_messages(message_history),
+                HumanMessage(content=user_message),
+            ],
+            "session_summary": session_summary,
+            "request_scope": "unclassified",
+            "routing_validated": False,
+            "retrieval_status": "not_run",
+            "retrieval_limitation": None,
+            "retriever_empty": False,
+            "sources_exhausted": False,
+        }
 
     @staticmethod
     def _current_turn_messages(messages: list) -> list:
@@ -228,24 +269,14 @@ class ReflexLearnerWorkflow:
         """
         self._ensure_initialized()
 
-        # Convert messages to LangChain format
-        messages = self._convert_messages(message_history)
-        messages.append(HumanMessage(content=user_message))
-
         thread_id = str(uuid.uuid4())
         configurable = {"thread_id": thread_id}
         if session_id:
             configurable["checkpoint_ns"] = session_id
         config = {"recursion_limit": recursion_limit, "configurable": configurable}
-        initial_state = {
-            "messages": messages,
-            "session_summary": session_summary,
-            "request_scope": "unclassified",
-            "routing_validated": False,
-            "retrieval_status": "not_run",
-            "retriever_empty": False,
-            "sources_exhausted": False,
-        }
+        initial_state = self._initial_turn_state(
+            user_message, message_history, session_summary
+        )
 
         try:
             # Track which agents are being called
@@ -286,11 +317,8 @@ class ReflexLearnerWorkflow:
                             yield self._response_event(msg.content, agent_name, msg)
 
                 if not response_emitted:
-                    context = result.get("context", "")
-                    fallback = self._get_fallback_message(result)
-                    yield WorkflowEvent(
-                        type=WorkflowEventType.RESPONSE,
-                        data={"content": fallback, "agent": "system"},
+                    yield self._response_event(
+                        self._get_fallback_message(result), "system"
                     )
 
                 yield WorkflowEvent(
@@ -334,23 +362,14 @@ class ReflexLearnerWorkflow:
         """
         self._ensure_initialized()
 
-        messages = self._convert_messages(message_history)
-        messages.append(HumanMessage(content=user_message))
-
         thread_id = str(uuid.uuid4())
         configurable = {"thread_id": thread_id}
         if session_id:
             configurable["checkpoint_ns"] = session_id
         config = {"recursion_limit": recursion_limit, "configurable": configurable}
-        initial_state = {
-            "messages": messages,
-            "session_summary": session_summary,
-            "request_scope": "unclassified",
-            "routing_validated": False,
-            "retrieval_status": "not_run",
-            "retriever_empty": False,
-            "sources_exhausted": False,
-        }
+        initial_state = self._initial_turn_state(
+            user_message, message_history, session_summary
+        )
 
         try:
             final_state = {}
@@ -404,11 +423,8 @@ class ReflexLearnerWorkflow:
                                 yield self._response_event(msg.content, agent_name, msg)
 
                 if not response_emitted:
-                    context = final_state.get("context", "")
-                    fallback = self._get_fallback_message(final_state)
-                    yield WorkflowEvent(
-                        type=WorkflowEventType.RESPONSE,
-                        data={"content": fallback, "agent": "system"},
+                    yield self._response_event(
+                        self._get_fallback_message(final_state), "system"
                     )
 
             yield WorkflowEvent(
@@ -448,21 +464,13 @@ class ReflexLearnerWorkflow:
         evaluation_observer=None,
     ) -> AsyncGenerator[WorkflowEvent, None]:
         """Streams observed node boundaries and reconciles model tokens with node outputs."""
-        messages = self._convert_messages(message_history)
-        messages.append(HumanMessage(content=user_message))
         configurable = {"thread_id": str(uuid.uuid4())}
         if session_id:
             configurable["checkpoint_ns"] = session_id
         config = {"recursion_limit": recursion_limit, "configurable": configurable}
-        initial_state = {
-            "messages": messages,
-            "session_summary": session_summary,
-            "request_scope": "unclassified",
-            "routing_validated": False,
-            "retrieval_status": "not_run",
-            "retriever_empty": False,
-            "sources_exhausted": False,
-        }
+        initial_state = self._initial_turn_state(
+            user_message, message_history, session_summary
+        )
 
         identity = {
             "session_id": turn_context.session_id
@@ -791,13 +799,18 @@ class ReflexLearnerWorkflow:
                 terminal_outcome = outcome
                 stage_outcome = "incomplete"
                 decision_made = True
-                yield WorkflowEvent(
-                    WorkflowEventType.COMPLETE,
-                    {
-                        "status": "error" if outcome == "error" else "success",
-                        "outcome": outcome,
-                    },
-                )
+                completion = {
+                    "status": "error" if outcome == "error" else "success",
+                    "outcome": outcome,
+                }
+                if outcome == "limitation":
+                    limitation = final_state.get("retrieval_limitation")
+                    retrieval_status = final_state.get("retrieval_status")
+                    if limitation == "clarification_required":
+                        completion["reason"] = limitation
+                    elif retrieval_status in RETRIEVER_FAILURE_REASONS:
+                        completion["reason"] = retrieval_status
+                yield WorkflowEvent(WorkflowEventType.COMPLETE, completion)
                 return
 
         except (asyncio.CancelledError, GeneratorExit):

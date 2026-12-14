@@ -444,6 +444,8 @@ def test_cached_replay_counts_new_turn_without_work(points, monkeypatch):
 
 
 def test_retrieval_fallback_and_tavily_retry_count_actual_work(points, monkeypatch):
+    from langchain_core.messages import HumanMessage
+
     from backend.workflows.agents.schemas import State
     from backend.workflows.agents.tools import deep_web_research
 
@@ -478,10 +480,18 @@ def test_retrieval_fallback_and_tavily_retry_count_actual_work(points, monkeypat
     async def run():
         with bind_chat_turn(context):
             update = await workflow.retriever_node(State())
-            assert not points("chat_fallbacks")
             assert await workflow.orchestrator_node(State(**update)) == {
-                "next_step": "researcher"
+                "next_step": "__end__"
             }
+            miss = State(retriever_empty=True, retrieval_status="topic_mismatch")
+            restricted_miss = miss.model_copy(
+                update={"messages": [HumanMessage(content="Do not search online.")]}
+            )
+            limited = await workflow.orchestrator_node(restricted_miss)
+            assert limited["retrieval_limitation"] == "local_only_miss"
+            assert limited["next_step"] == "__end__"
+            assert not points("chat_fallbacks")
+            assert await workflow.orchestrator_node(miss) == {"next_step": "researcher"}
             assert not calls
             await search.ainvoke({"topic": "synthetic topic"})
 
@@ -490,7 +500,7 @@ def test_retrieval_fallback_and_tavily_retry_count_actual_work(points, monkeypat
         context.tavily_attempts == 2
         and context.tavily_logical_searches == context.retries_used == 1
     )
-    assert rows(points, "chat_fallbacks") == [({"cause": "invalid_selection"}, 1)]
+    assert rows(points, "chat_fallbacks") == [({"cause": "topic_mismatch"}, 1)]
     assert {
         (row["kind"], row["provider"], row["attempt"], row["result"]): n
         for row, n in rows(points, "chat_provider_attempts")

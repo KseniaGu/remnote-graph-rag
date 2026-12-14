@@ -1494,7 +1494,10 @@ class AppState(rx.State):
                             return terminal("error", "workflow_error")
                         return terminal(
                             outcome,
-                            "workflow_error" if outcome == "error" else "success",
+                            event.data.get(
+                                "reason",
+                                "workflow_error" if outcome == "error" else "success",
+                            ),
                         )
 
         await self._set_request_error(request, ERROR_WORKFLOW_FAILED)

@@ -10,6 +10,7 @@ from langchain_core.exceptions import OutputParserException
 from synthetic_runtime import llm_run, make_scenario, root_run
 
 from backend.evaluation.runtime_evaluation import (
+    ProviderObservation,
     RuntimeRecord,
     RuntimeScenario,
     evaluate_with_openevals_judge,
@@ -21,7 +22,11 @@ from backend.evaluation.runtime_evaluation import (
     summarize_runtime_results,
     write_runtime_artifacts,
 )
-from backend.evaluation.runtime_live import _live_error_code, _live_graph_observation
+from backend.evaluation.runtime_live import (
+    _live_error_code,
+    _live_graph_observation,
+    _live_retrieval_outcome,
+)
 from scripts.evaluate_runtime_workflow import main
 
 
@@ -341,6 +346,26 @@ class RuntimeEvaluationTests(unittest.TestCase):
             "invalid_retriever_output", {item.code for item in record.failures}
         )
         self.assertIn("model_output_truncated", {item.code for item in record.failures})
+
+    def test_live_observer_retains_failure_boundary(self):
+        provider = ProviderObservation(
+            run_id="retriever-length",
+            node="retriever",
+            stop_reason="length",
+            content_present=False,
+            tool_call_count=0,
+        )
+        for status, providers, expected in (
+            ("no_tool_call", [], "no_tool_call"),
+            ("no_tool_call", [provider], "invalid_model_output"),
+            ("invalid_model_output", [], "invalid_model_output"),
+            ("tool_error", [], "tool_error"),
+            ("topic_mismatch", [], "topic_mismatch"),
+        ):
+            with self.subTest(status=status, normalized=expected):
+                self.assertEqual(
+                    expected, _live_retrieval_outcome([status], providers, [])
+                )
 
     def test_empty_retrieval_after_local_tool_is_true_empty(self):
         record = normalize_trace_runs(

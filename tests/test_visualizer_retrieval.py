@@ -1,7 +1,6 @@
 import unittest
 from types import SimpleNamespace
 
-import pytest
 from llama_index.core.vector_stores import VectorStoreQueryResult
 
 from backend.configs.search import KnowledgeGraphSearchSettings
@@ -232,10 +231,6 @@ def test_structured_graph_retains_stored_mentions_without_node_source_metadata(
     }
 
 
-class KnownFocusExclusionFailure(AssertionError):
-    """Identifies the known failure to exclude incidental graph nodes."""
-
-
 class VisualizerRetrievalPipelineTests(unittest.TestCase):
     def _partial_anchor_focus_fixture(self):
         root = FakeGraphNode("concept_orion", "Orion", source_chunk_ids=["chunk_orion"])
@@ -322,15 +317,15 @@ class VisualizerRetrievalPipelineTests(unittest.TestCase):
                 make_source_metadata(source="Other", path=["Other"]),
             ),
         }
-        return VisualizerRetrievalPipeline(
-            make_indexer(
-                FakeVectorStore(
-                    {"postprocessed_retrieval_chunk": ["chunk_orion", "chunk_other"]}
-                ),
-                graph_store,
-                docs,
-            )
+        indexer = make_indexer(
+            FakeVectorStore(
+                {"postprocessed_retrieval_chunk": ["chunk_orion", "chunk_other"]}
+            ),
+            graph_store,
+            docs,
         )
+        indexer.kg_search_settings.visualizer_source_linked_focus = True
+        return VisualizerRetrievalPipeline(indexer)
 
     def test_specific_query_focus_fixture_preserves_useful_and_explicit_generic_controls(
         self,
@@ -400,22 +395,21 @@ class VisualizerRetrievalPipelineTests(unittest.TestCase):
         for subject, predicate, object_ in triplets:
             self.assertEqual(predicate, graph.edges[subject, object_]["relation"])
 
-    @pytest.mark.xfail(
-        strict=True,
-        raises=KnownFocusExclusionFailure,
-        reason="Known generic partial-anchor leakage; XPASS requires review of this limitation",
-    )
     def test_specific_query_excludes_incidental_generic_partial_anchor(self) -> None:
-        """Document the unmet focus expectation without prescribing a pruning rule."""
         pipeline = self._partial_anchor_focus_fixture()
         query = "Orion model architecture"
         nodes, _, _ = pipeline.visualize([query])
-        if not {
-            "concept_bridge",
-            "concept_incidental",
-            "concept_evaluation",
-        }.isdisjoint(nodes):
-            raise KnownFocusExclusionFailure("Incidental graph nodes were included")
+        self.assertTrue(
+            {"concept_bridge", "concept_incidental", "concept_evaluation"}.isdisjoint(
+                nodes
+            )
+        )
+        pipeline.settings.visualizer_source_linked_focus = False
+        self.assertIn("concept_incidental", pipeline.visualize([query])[0])
+        pipeline.settings.visualizer_source_linked_focus = True
+        for query in ("Orion vs Model Architecture", "Orion and Model Architecture"):
+            nodes, _, _ = pipeline.visualize([query])
+            self.assertTrue({"concept_orion", "concept_bridge"}.issubset(nodes))
 
     def test_exact_anchor_resolution_emits_semantic_concept_relation(self) -> None:
         text_classification = FakeGraphNode(

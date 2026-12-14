@@ -30,6 +30,7 @@ _ROOT_OUTCOMES = {
     "graph",
     "out_of_scope",
     "no_results",
+    "limitation",
     "empty",
     "error",
     "interrupted",

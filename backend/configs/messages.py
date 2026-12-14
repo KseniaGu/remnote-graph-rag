@@ -18,10 +18,33 @@ FALLBACK_OUT_OF_SCOPE = (
     "programming, and systems topics."
 )
 
+FALLBACK_CLARIFICATION_REQUIRED = (
+    "Which technical meaning or context do you have in mind?"
+)
+
 FALLBACK_VISUALIZATION_FAILED = (
     "I wasn't able to create a visualization for this topic. "
     "The knowledge graph may not contain enough data about it. "
     "Try adding notes on this topic first."
+)
+
+FALLBACK_LOCAL_LOOKUP_FAILED = (
+    "I couldn't complete the local lookup. Try again or supply a relevant note."
+)
+
+FALLBACK_LOCAL_ONLY_MISS = (
+    "I couldn't find adequate local evidence for this request. "
+    "Try supplying a relevant note or narrowing the question."
+)
+
+FALLBACK_GROUNDED_MAP_UNAVAILABLE = (
+    "I couldn't produce a grounded map for this request. "
+    "Try supplying a note that describes the concepts and their connections."
+)
+
+FALLBACK_GROUNDED_MAP_LOOKUP_FAILED = (
+    "I couldn't complete the local lookup to produce a grounded map. "
+    "Try supplying a note that describes the concepts and their connections."
 )
 
 FALLBACK_NO_RESULTS = (

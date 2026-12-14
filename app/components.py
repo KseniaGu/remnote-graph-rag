@@ -466,6 +466,7 @@ def execution_details(turn: StudyTurn) -> rx.Component:
         ("graph", "Map ready"),
         ("out_of_scope", "Outside study scope"),
         ("no_results", "No results"),
+        ("limitation", "Limitation explained"),
         ("empty", "No response"),
         ("error", "Failed"),
         ("interrupted", "Interrupted"),

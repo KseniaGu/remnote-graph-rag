@@ -239,6 +239,10 @@ class VisualizerRetrievalPipeline:
             return [], []
 
         nodes, edges = self._shape_graph(concept_candidates, edge_candidates)
+        if self.settings.visualizer_source_linked_focus:
+            nodes, edges = self._focus_graph(
+                nodes, edges, [query for _, query in canonical_queries]
+            )
         observe_retrieval(
             "visualizer_shape",
             lambda: {
@@ -253,6 +257,63 @@ class VisualizerRetrievalPipeline:
             return [], []
 
         return nodes, edges
+
+    def _focus_graph(
+        self,
+        nodes: list[ConceptCandidate],
+        edges: list[EdgeCandidate],
+        queries: list[str],
+    ) -> tuple[list[ConceptCandidate], list[EdgeCandidate]]:
+        """Drop incidental branches when the named focus has sourced relations."""
+        adjacency: dict[str, set[str]] = {}
+        for edge in edges:
+            if not edge.synthetic and edge.evidence_chunk_ids:
+                adjacency.setdefault(edge.subject_id, set()).add(edge.object_id)
+                adjacency.setdefault(edge.object_id, set()).add(edge.subject_id)
+
+        anchors = [
+            (node.node_id, self._normalize_text(label))
+            for node in nodes
+            if node.is_anchor and node.support_chunk_ids and node.node_id in adjacency
+            for label in [node.label, *self._node_aliases(node.node)]
+        ]
+        focus: set[str] = set()
+        for query in queries:
+            # Leave lists and requests with unresolved sides to the existing selection.
+            if re.search(
+                r"[,/;&]|\b(?:and|or|with|between|against|compare)\b", query, re.I
+            ):
+                return nodes, edges
+            for raw_term in self._anchor_terms(query):
+                term = self._normalize_text(raw_term)
+                matches = [
+                    (len(label), node_id)
+                    for node_id, label in anchors
+                    if label and re.match(rf"{re.escape(label)}s?(?: |$)", term)
+                ]
+                if not matches:
+                    return nodes, edges
+                longest, _ = max(matches)
+                winners = {node_id for length, node_id in matches if length == longest}
+                if len(winners) != 1:
+                    return nodes, edges
+                focus.update(winners)
+
+        if not focus:
+            return nodes, edges
+        pending = list(focus)
+        while pending:
+            neighbors = adjacency[pending.pop()] - focus
+            focus.update(neighbors)
+            pending.extend(neighbors)
+        return (
+            [node for node in nodes if node.node_id in focus],
+            [
+                edge
+                for edge in edges
+                if edge.subject_id in focus and edge.object_id in focus
+            ],
+        )
 
     def _resolve_anchors(self, query: str) -> list[ConceptCandidate]:
         anchors: dict[str, ConceptCandidate] = {}

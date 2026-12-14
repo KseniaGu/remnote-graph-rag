@@ -3,6 +3,7 @@ import json
 import random
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from io import BytesIO
 from typing import Any
 
@@ -39,6 +40,8 @@ from backend.utils.chat_errors import (
     UserFacingChatError,
 )
 from backend.utils.chat_limits import (
+    EvaluationBudgetExceeded,
+    EvaluationBudgetUnavailable,
     get_chat_limit_service,
     get_current_chat_turn,
     is_transient_provider_error,
@@ -55,9 +58,15 @@ from backend.workflows.agents.analyst_retrieval import AnalystRetrievalPipeline
 from backend.workflows.agents.factory import AgentsFactory
 from backend.workflows.agents.retrieval_access import RetrievalStoreAccess
 from backend.workflows.agents.retrieval_diagnostics import retrieval_tool
-from backend.workflows.agents.schemas import ResearchResult, RoutingDecision, State
+from backend.workflows.agents.schemas import (
+    ResearchResult,
+    RetrievalLimitation,
+    RoutingDecision,
+    State,
+)
 from backend.workflows.agents.tools import (
     KnowledgeSearchInput,
+    QueryListInput,
     deep_web_research,
     get_subgraphs_to_visualize,
     search_knowledge_base,
@@ -69,6 +78,7 @@ from backend.workflows.presentation import (
     ResponseSource,
     validated_web_url,
 )
+from backend.workflows.turn_instructions import explicit_turn_instructions
 
 logger = get_logger(WORKFLOW_LOGGING)
 
@@ -286,13 +296,25 @@ class LearnerWorkflow:
                             strict=True,
                             provider={"require_parameters": True},
                         )
+                    elif model_settings.provider == LLMProviderType.groq:
+                        model = model.with_structured_output(
+                            RoutingDecision,
+                            include_raw=True,
+                            method="json_schema",
+                            strict=True,
+                        )
                     else:
                         model = model.with_structured_output(
                             RoutingDecision, include_raw=True
                         )
                 elif role_type == ModelRoleType.retriever:
+                    tool_choice = (
+                        {"tool_choice": "auto"}
+                        if model_settings.provider == LLMProviderType.groq
+                        else {}
+                    )
                     model = model.bind_tools(
-                        [base_kb_search_tool, visualizer_kb_search_tool]
+                        [base_kb_search_tool, visualizer_kb_search_tool], **tool_choice
                     )
 
             setattr(self, role_type.name, model)
@@ -533,17 +555,29 @@ class LearnerWorkflow:
         while True:
             attempt_number += 1
             try:
-                await self.chat_limit_service.reserve_llm_attempt(
-                    context, provider, role_type.name
+                binding = await self.chat_limit_service.reserve_llm_attempt(
+                    context,
+                    provider,
+                    role_type.name,
+                    model_settings=provider_settings,
+                    messages=messages_to_pass,
                 )
             except Exception:
                 observation.rejected()
                 raise
             try:
-                with observation.dispatch(attempt_number):
+                with observation.dispatch(attempt_number), binding or nullcontext():
                     response = await model.ainvoke(
                         messages_to_pass, config={"run_name": run_name}
                     )
+                    if (
+                        binding
+                        and provider == LLMProviderType.openrouter
+                        and isinstance(response, AIMessage)
+                        and response.response_metadata.get("finish_reason") == "error"
+                    ):
+                        # A choice-bearing SSE error can arrive as a normal SDK return.
+                        raise AIServiceUnavailable()
                 usage_response = (
                     response.get("raw")
                     if role_type == ModelRoleType.orchestrator
@@ -556,10 +590,19 @@ class LearnerWorkflow:
                     return self._normalize_routing_decision(
                         response,
                         allow_parsed_text=provider
-                        in (LLMProviderType.ollama, LLMProviderType.openrouter),
+                        in (
+                            LLMProviderType.ollama,
+                            LLMProviderType.openrouter,
+                            LLMProviderType.groq,
+                        ),
+                        require_native_json=provider == LLMProviderType.groq,
                     )
                 return response
-            except UserFacingChatError:
+            except (
+                UserFacingChatError,
+                EvaluationBudgetUnavailable,
+                EvaluationBudgetExceeded,
+            ):
                 raise
             except Exception as exc:
                 should_retry = (
@@ -680,7 +723,11 @@ class LearnerWorkflow:
         ctx = state.context or ""
 
         # Priority 0: terminal signals set earlier in this turn.
-        if state.request_scope == "out_of_scope" or state.sources_exhausted:
+        if (
+            state.request_scope == "out_of_scope"
+            or state.sources_exhausted
+            or state.retrieval_limitation
+        ):
             return "__end__"
         # Retriever serializes its one tool result as the top-level object.
         if (
@@ -744,16 +791,10 @@ class LearnerWorkflow:
 
         deterministic = self._deterministic_route(state)
         if deterministic is not None:
-            turn = get_current_chat_turn()
-            if (
-                turn
-                and turn.observe_serving
-                and state.retriever_empty
-                and deterministic == ModelRoleType.researcher.name
-            ):
-                metrics.add("chat_fallbacks", cause=turn.retrieval_fallback or "other")
-            logger.info(f"[ORCHESTRATOR] Routing to: {deterministic} (deterministic)")
-            return {"next_step": deterministic}
+            logger.info("[ORCHESTRATOR] Deterministic route", next_step=deterministic)
+            return self._route_with_constraints(
+                state, deterministic, state.request_scope
+            )
 
         messages_to_pass = self.create_messages_to_pass(
             ModelRoleType.orchestrator,
@@ -762,14 +803,23 @@ class LearnerWorkflow:
         )
         response = await self.call_model(messages_to_pass, ModelRoleType.orchestrator)
 
-        if response:
-            request_scope = response.request_scope
-            next_step = response.next_step
-            if request_scope == "out_of_scope":
-                next_step = "__end__"
+        if not response:
+            raise AIResponseInvalid()
 
-            # Safety: don't route to visualizer without graph data (first attempt only).
-            if next_step == "visualizer" and "get_subgraphs_to_visualize" not in ctx:
+        request_scope = response.request_scope
+        next_step = "__end__" if request_scope == "out_of_scope" else response.next_step
+        needs_graph_lookup = (
+            next_step == "visualizer" and "get_subgraphs_to_visualize" not in ctx
+        )
+        if request_scope == "ambiguous" and (
+            next_step in ("retriever", "researcher") or needs_graph_lookup
+        ):
+            route = {
+                **self._retrieval_limitation("clarification_required"),
+                "next_step": "__end__",
+            }
+        else:
+            if needs_graph_lookup:
                 logger.warning(
                     "[ORCHESTRATOR] No graph data for visualizer. Routing to retriever."
                 )
@@ -778,22 +828,58 @@ class LearnerWorkflow:
                 if turn and turn.observe_serving:
                     metrics.add("chat_fallbacks", cause="missing_graph_data")
 
-            logger.info(
-                "[ORCHESTRATOR] Routing decision",
-                next_step=next_step,
-                request_scope=request_scope,
+            route = self._route_with_constraints(state, next_step, request_scope)
+        logger.info(
+            "[ORCHESTRATOR] Routing decision",
+            next_step=route["next_step"],
+            request_scope=request_scope,
+        )
+        return {**route, "request_scope": request_scope, "routing_validated": True}
+
+    @staticmethod
+    def _route_with_constraints(
+        state: State, next_step: str, request_scope: str
+    ) -> dict[str, Any]:
+        """Apply the current turn's constraints to every proposed Researcher route."""
+        if next_step != "researcher":
+            return {"next_step": next_step}
+
+        graph_requested, local_only = explicit_turn_instructions(state.messages)
+        if graph_requested or local_only:
+            if request_scope == "in_scope" and state.retrieval_status == "not_run":
+                return {"next_step": "retriever"}
+            reason = (
+                "graph_unavailable"
+                if graph_requested
+                else ("local_only_miss" if state.retriever_empty else "lookup_failed")
             )
             return {
-                "next_step": next_step,
-                "request_scope": request_scope,
-                "routing_validated": True,
+                **LearnerWorkflow._retrieval_limitation(reason),
+                "next_step": "__end__",
             }
 
-        raise AIResponseInvalid()
+        turn = get_current_chat_turn()
+        if turn and turn.observe_serving and state.retriever_empty:
+            metrics.add("chat_fallbacks", cause=state.retrieval_status)
+        return {"next_step": next_step}
+
+    @staticmethod
+    def _retrieval_limitation(reason: RetrievalLimitation) -> dict[str, Any]:
+        logger.info("Local retrieval limited", reason=reason)
+        return {
+            "retrieval_limitation": reason,
+            "context": "",
+            "context_evidence": None,
+            "visual_artifacts": [],
+            "retriever_empty": False,
+        }
 
     @staticmethod
     def _normalize_routing_decision(
-        response: Any, *, allow_parsed_text: bool = False
+        response: Any,
+        *,
+        allow_parsed_text: bool = False,
+        require_native_json: bool = False,
     ) -> RoutingDecision:
         """Validate the raw structured envelope before making routing decisions."""
         if not isinstance(response, dict) or set(response) != {
@@ -806,6 +892,13 @@ class LearnerWorkflow:
         if not isinstance(raw, AIMessage) or raw.invalid_tool_calls:
             raise AIResponseInvalid()
         calls = raw.tool_calls
+        if require_native_json and (
+            calls
+            or raw.additional_kwargs.get("refusal")
+            or raw.response_metadata.get("finish_reason") != "stop"
+            or not isinstance(response["parsed"], RoutingDecision)
+        ):
+            raise AIResponseInvalid()
         try:
             if calls:
                 if (
@@ -856,82 +949,75 @@ class LearnerWorkflow:
             raise AIResponseInvalid() from None
 
     async def retriever_node(self, state: State) -> dict[str, Any]:
-        """Retriever agent: fetches information from knowledge base or prepares visualization data.
-
-        Analyzes user request to determine intent:
-        - Information search: calls search_knowledge_base tool to retrieve relevant facts
-        - Visualization: calls get_subgraphs_to_visualize to gather graph structure data
-
-        The retrieved data is stored in context for downstream agents (Analyst, Visualizer).
-
-        Args:
-            state: Current workflow state.
-
-        Returns:
-            Dictionary with updated context containing tool results.
-        """
-        model_name = ModelRoleType.retriever.name.upper()
+        """Validate one local tool selection before executing it."""
         messages_to_pass = self.create_messages_to_pass(
             ModelRoleType.retriever, state, ("input_text", "conversation_history")
         )
-
         response = await self.call_model(messages_to_pass, ModelRoleType.retriever)
+        graph_requested, _ = explicit_turn_instructions(state.messages)
+        calls = (
+            [*response.tool_calls, *response.invalid_tool_calls]
+            if isinstance(response, AIMessage)
+            else []
+        )
+        name = calls[0].get("name") if len(calls) == 1 else None
+        graph_selected = name == "get_subgraphs_to_visualize"
+
+        def failed(status: str) -> dict[str, Any]:
+            logger.info("Local retrieval failed", retrieval_status=status)
+            reason = (
+                "graph_unavailable"
+                if graph_requested or graph_selected
+                else "lookup_failed"
+            )
+            return {**self._retrieval_limitation(reason), "retrieval_status": status}
+
+        if response is None or (isinstance(response, AIMessage) and not calls):
+            return failed("no_tool_call")
+        if (
+            not isinstance(response, AIMessage)
+            or response.invalid_tool_calls
+            or name not in ("search_knowledge_base", "get_subgraphs_to_visualize")
+            or (graph_requested and not graph_selected)
+        ):
+            return failed("invalid_model_output")
+
+        try:
+            if graph_selected:
+                QueryListInput.model_validate(calls[0].get("args"))
+            else:
+                search = KnowledgeSearchInput.model_validate(calls[0].get("args"))
+                if search.topic_policy == "broad" and (
+                    state.request_scope != "in_scope" or not state.routing_validated
+                ):
+                    return failed("invalid_model_output")
+        except ValidationError:
+            return failed("invalid_model_output")
+
+        tool_results = await self.call_tools(response)
         context_evidence = None
-        if response and response.invalid_tool_calls:
-            raise AIResponseInvalid()
-        if response and response.tool_calls:
-            for tool_call in response.tool_calls:
-                if tool_call.get("name") == "search_knowledge_base":
-                    try:
-                        search = KnowledgeSearchInput.model_validate(
-                            tool_call.get("args")
-                        )
-                        if search.topic_policy == "broad" and (
-                            state.request_scope != "in_scope"
-                            or not state.routing_validated
-                        ):
-                            raise ValueError(
-                                "broad search requires validated in-scope routing"
-                            )
-                    except (ValueError, TypeError, ValidationError):
-                        raise AIResponseInvalid() from None
-            tool_results = await self.call_tools(response)
+        try:
             kb_result = tool_results.get("search_knowledge_base")
             if isinstance(kb_result, ToolMessage):
+                if kb_result.status == "error":
+                    return failed("tool_error")
                 if kb_result.artifact is not None:
                     context_evidence = ResponseEvidence.model_validate(
                         kb_result.artifact
                     )
                 tool_results["search_knowledge_base"] = kb_result.content
             retrieval_status = self._assess_retrieval_results(tool_results)
-        else:
-            tool_results = {}
-            retrieval_status = "no_results"
+        except ValueError:
+            return failed("tool_error")
 
-        logger.info(
-            f"[{model_name}] Retrieval assessed",
-            retrieval_status=retrieval_status,
-        )
-        if retrieval_status != "adequate":
-            turn = get_current_chat_turn()
-            if turn and turn.observe_serving:
-                selected = any(
-                    call.get("name") in TOOLS
-                    for call in (response.tool_calls if response else ())
-                )
-                turn.retrieval_fallback = (
-                    retrieval_status if selected else "invalid_selection"
-                )
-            return {
-                "context": "",
-                "context_evidence": None,
-                "retriever_empty": True,
-                "retrieval_status": retrieval_status,
-            }
+        if retrieval_status == "tool_error":
+            return failed(retrieval_status)
+        logger.info("Local retrieval assessed", retrieval_status=retrieval_status)
+        adequate = retrieval_status == "adequate"
         return {
-            "context": json.dumps(tool_results, ensure_ascii=False),
-            "context_evidence": context_evidence,
-            "retriever_empty": False,
+            "context": json.dumps(tool_results, ensure_ascii=False) if adequate else "",
+            "context_evidence": context_evidence if adequate else None,
+            "retriever_empty": not adequate,
             "retrieval_status": retrieval_status,
         }
 
@@ -941,24 +1027,22 @@ class LearnerWorkflow:
     @classmethod
     def _assess_retrieval_results(cls, tool_results: dict[str, Any] | None) -> str:
         """Classifies retrieval output without conflating distinct failure modes."""
-        if not tool_results:
-            return "no_results"
-
-        for tool_name, value in tool_results.items():
+        for tool_name, value in (tool_results or {}).items():
             if tool_name == "get_subgraphs_to_visualize":
+                GraphToolResult.model_validate(value)
                 return "adequate"
             if tool_name != "search_knowledge_base" or not isinstance(value, str):
                 continue
 
             result = value.strip()
-            if not result or result == RETRIEVAL_NO_RESULTS:
+            if result == RETRIEVAL_NO_RESULTS:
                 return "no_results"
             if result == RETRIEVAL_BELOW_THRESHOLD:
                 return "below_threshold"
             if result == RETRIEVAL_TOPIC_MISMATCH:
                 return "topic_mismatch"
             if "[RELATION]" not in result and "[SOURCE]" not in result:
-                return "no_results"
+                return "tool_error"
 
             scores = re.findall(r"\(Score:\s*([\d.]+)", result)
             if scores and not any(
@@ -967,7 +1051,7 @@ class LearnerWorkflow:
                 return "below_threshold"
             return "adequate"
 
-        return "no_results"
+        return "tool_error"
 
     async def researcher_node(self, state: State) -> dict[str, Any]:
         """Researcher agent: conducts web research for information not in knowledge base.
@@ -1197,9 +1281,9 @@ class LearnerWorkflow:
             result = GraphToolResult.model_validate(raw)
         except (ValueError, KeyError, TypeError):
             logger.warning("[VISUALIZER] Invalid structured graph tool result")
-            return {"context": "Visualization failed", "context_evidence": None}
+            return self._retrieval_limitation("graph_unavailable")
         if result.graph is None:
-            return {"context": VISUALIZATION_EMPTY_CONTEXT, "context_evidence": None}
+            return self._retrieval_limitation("graph_unavailable")
         graph = result.graph.model_copy(update={"retrieval_queries": result.queries})
         return {
             "visual_artifacts": [

@@ -72,6 +72,9 @@ TEST_SOURCES = [
 MIN_RELEVANCE_SCORE = (
     0.1  # Retriever's threshold that is applied on the scores generated with Reranker
 )
+RETRIEVER_FAILURE_REASONS = frozenset(
+    {"no_tool_call", "invalid_model_output", "tool_error"}
+)
 RETRIEVAL_NO_RESULTS = "No relevant information found."
 RETRIEVAL_BELOW_THRESHOLD = "Retrieval results were below the relevance threshold."
 RETRIEVAL_TOPIC_MISMATCH = "Retrieved evidence did not cover the required topics."

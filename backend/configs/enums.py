@@ -120,6 +120,7 @@ class LLMProviderType(StrEnum):
     openai = "openai"
     gemini = "gemini"
     openrouter = "openrouter"
+    groq = "groq"
 
 
 class WorkflowEventType(str, Enum):

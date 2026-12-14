@@ -43,6 +43,11 @@ class RoutingDecision(BaseModel):
     reasoning: str = Field(description="Short justification for the routing choice")
 
 
+RetrievalLimitation = Literal[
+    "lookup_failed", "local_only_miss", "graph_unavailable", "clarification_required"
+]
+
+
 class State(BaseModel):
     """Graph workflow state configuration."""
 
@@ -75,7 +80,7 @@ class State(BaseModel):
     )
     retriever_empty: bool = Field(
         default=False,
-        description="True when the Retriever returned no KB hits this turn (escalation signal for Researcher).",
+        description="True when a completed text lookup found inadequate evidence.",
     )
     sources_exhausted: bool = Field(
         default=False,
@@ -92,11 +97,19 @@ class State(BaseModel):
         description="Whether the current turn has a validated routing decision.",
     )
     retrieval_status: Literal[
-        "not_run", "adequate", "no_results", "below_threshold", "topic_mismatch"
+        "not_run",
+        "adequate",
+        "no_tool_call",
+        "invalid_model_output",
+        "tool_error",
+        "no_results",
+        "below_threshold",
+        "topic_mismatch",
     ] = Field(
         default="not_run",
-        description="Deterministic assessment of this turn's retrieval result.",
+        description="Deterministic assessment of this turn's local lookup.",
     )
+    retrieval_limitation: RetrievalLimitation | None = None
 
     @classmethod
     def get_literal_values(cls, field_name: str) -> tuple[Any, ...]:

@@ -16,7 +16,6 @@ from backend.configs.chat_limits import ChatLimitsSettings
 from backend.configs.constants import (
     CACHE_SCHEMA_VERSION,
     SESSION_MEMORY_SCHEMA_VERSION,
-    VISUALIZATION_EMPTY_CONTEXT,
 )
 from backend.configs.enums import ModelRoleType, WorkflowEventType
 from backend.utils.cache import QuickActionAnswerCache, normalize_quick_action_prompt
@@ -540,24 +539,19 @@ def test_structured_graph_only_turn_survives_bridge_cache_and_snapshot(stores, r
 
 
 @pytest.mark.parametrize(
-    ("context", "expected"),
+    "context",
     [
-        (
-            '{"get_subgraphs_to_visualize":{"queries":["Map"],"graph":null}}',
-            VISUALIZATION_EMPTY_CONTEXT,
-        ),
-        (
-            '{"get_subgraphs_to_visualize":{"queries":["Map"],"graph":{}}}',
-            "Visualization failed",
-        ),
-        ("malformed", "Visualization failed"),
+        '{"get_subgraphs_to_visualize":{"queries":["Map"],"graph":null}}',
+        '{"get_subgraphs_to_visualize":{"queries":["Map"],"graph":{}}}',
+        "malformed",
     ],
 )
-def test_structured_visualizer_empty_and_malformed_results(context, expected):
+def test_structured_visualizer_empty_and_malformed_results(context):
     workflow = object.__new__(LearnerWorkflow)
     result = asyncio.run(workflow.visualizer_node(State(context=context)))
-    assert result["context"] == expected
-    assert "visual_artifacts" not in result
+    assert result["retrieval_limitation"] == "graph_unavailable"
+    assert result["context"] == ""
+    assert result["visual_artifacts"] == []
 
 
 def test_structured_graph_through_the_workflow_tool_and_bridge():
