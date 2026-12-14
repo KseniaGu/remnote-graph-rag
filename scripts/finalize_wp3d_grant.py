@@ -41,15 +41,38 @@ def durable_slots(path, day, daily_limit, provider_slots=None):
     return ceiling - len(reservations)
 
 
-def bind(config, template_path, template_sha, grant_path, plan, selection, key):
+def bind(
+    config,
+    template_path,
+    template_sha,
+    grant_path,
+    plan,
+    selection,
+    key,
+    *,
+    operator=None,
+):
     template, _ = metadata._read_control(template_path, template_sha)
-    observed, initial_sha = metadata._initial(config)
-    now = datetime.now(UTC)
     daily_limit = app.approved_daily_batch_limit(plan, template)
-    quota, checked_sha = app.read_quota(
-        config.initial_quota, config.identity, template["demo_reserve"], daily_limit
-    )
-    app.require(
+    attempts, _ = app.grant_limits(template["authorization"])
+    try:
+        observed, initial_sha = metadata._initial(config)
+        quota, checked_sha = app.read_quota(
+            config.initial_quota, config.identity, template["demo_reserve"], daily_limit
+        )
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        app.EvaluationGuardUnavailable,
+    ):
+        raise metadata.MetadataError(
+            metadata.MetadataFailure.EVIDENCE, phase="initial"
+        ) from None
+    now = datetime.now(UTC)
+    if not (
         template["initial_quota_sha256"] is None
         and checked_sha == initial_sha
         and timedelta(0) <= now - observed <= timedelta(seconds=metadata.STARTUP_MAX)
@@ -60,16 +83,22 @@ def bind(config, template_path, template_sha, grant_path, plan, selection, key):
             daily_limit,
             quota["remaining_requests"] - quota["demo_reserve"],
         )
-        >= app.ATTEMPTS,
-        "initial receipt or durable capacity is insufficient",
-    )
+        >= attempts
+    ):
+        raise metadata.MetadataError(
+            metadata.MetadataFailure.ADMISSION, phase="initial"
+        )
     final = template | {"initial_quota_sha256": initial_sha}
     metadata._publish(grant_path, final)
     saved, final_sha = metadata._read_control(grant_path)
     app.require(saved == final, "grant changed during publication")
     metadata._checked_grant(config, grant_path, final_sha)
     grant_args = SimpleNamespace(
-        grant=grant_path, grant_sha256=final_sha, scratch=config.scratch
+        grant=grant_path,
+        grant_sha256=final_sha,
+        scratch=config.scratch,
+        panel_release=getattr(operator, "panel_release", None),
+        panel_release_sha256=getattr(operator, "panel_release_sha256", None),
     )
     app.verified_grant(grant_args, plan, template["plan_sha256"], selection, key)
     return final_sha
@@ -84,10 +113,33 @@ def prepare(args, initial_key, run_key):
     template, _ = metadata._read_control(args.template, args.template_sha256)
     plan, plan_sha = app.read_private(args.plan)
     _, selection, _ = app.reviewed_selection(plan)
+    app.require(
+        plan.get("environment") == app.environment(plan["schema_version"]),
+        "reviewed trial environment differs",
+    )
     grant_args = SimpleNamespace(
-        grant=args.template, grant_sha256=args.template_sha256, scratch=config.scratch
+        grant=args.template,
+        grant_sha256=args.template_sha256,
+        scratch=config.scratch,
+        panel_release=getattr(args, "panel_release", None),
+        panel_release_sha256=getattr(args, "panel_release_sha256", None),
     )
     app.verified_grant(grant_args, plan, plan_sha, selection, run_key)
+    panel = plan["schema_version"] == app.FINAL_PANEL_PLAN
+    if panel:
+        from scripts.wp4_final_panel import admission
+
+        app.require(
+            template["metadata_approval_sha256"] == args.approval_sha256,
+            "final panel quota approval differs from the trial template",
+        )
+        admission(
+            config.ledger,
+            template["trial"],
+            grant_args.panel_binding[0],
+            recovery="interrupted_execution" in plan,
+        )
+        args.panel_groq_key_sha256 = grant_args.panel_binding[1]
     slots = (config.initial_quota, *config.refresh_files)
     output = Path(template["output"])
     cpus = {int(cpu) for cpu in args.cpuset.split(",")}
@@ -152,24 +204,33 @@ def prepare(args, initial_key, run_key):
     app.require(
         plan_sha == template["plan_sha256"]
         and plan["workflow_code"] == app.source_controls(args.archive)
-        and plan["environment"] == app.environment()
         and plan["pilot_support_sha256"] == app.digest(args.pilot_support)
         and plan["asset_controls"] == app.verify_assets(plan["assets"]),
         "reviewed plan, source, serving or assets differ",
     )
-    app.verify_role_serving(plan, plan["wire"])
+    app.verify_role_serving(plan, plan["roles"] if panel else plan["wire"])
     app.load_transfer_policy(transfer_path, plan["transfer_policy_sha256"])
     day = datetime.now(UTC).date().isoformat()
     daily_limit = app.approved_daily_batch_limit(plan, template)
-    app.require(
-        durable_slots(config.ledger, day, daily_limit) >= app.ATTEMPTS,
-        "durable same-day ceiling already excludes this run",
-    )
+    attempts, _ = app.grant_limits(template["authorization"])
+    if durable_slots(config.ledger, day, daily_limit) < attempts:
+        raise metadata.MetadataError(
+            metadata.MetadataFailure.ADMISSION, phase="initial"
+        )
     return config, plan, selection
 
 
 def execute(args, initial_key, run_key):
     config, plan, selection = prepare(args, initial_key, run_key)
+    panel = plan.get("schema_version") == app.FINAL_PANEL_PLAN
+    if panel:
+        from scripts.wp4_final_panel import verify_descriptor
+
+        app.require(
+            type(args.groq_key_fd) is int, "a protected Groq descriptor is required"
+        )
+        args.panel_groq_key = metadata._key(args.groq_key_fd)
+        verify_descriptor(args.panel_groq_key, args.panel_groq_key_sha256)
     started = monotonic()
     metadata.publish_initial(config, initial_key)
     args.grant_sha256 = bind(
@@ -180,6 +241,7 @@ def execute(args, initial_key, run_key):
         plan,
         selection,
         run_key,
+        **({"operator": args} if panel else {}),
     )
     app.require(
         0 <= monotonic() - started <= metadata.STARTUP_MAX,
@@ -196,11 +258,15 @@ def main():
         parser.add_argument(f"--{name}", required=True)
     for name in ("initial-key-fd", "run-key-fd"):
         parser.add_argument(f"--{name}", required=True, type=int)
+    parser.add_argument("--panel-release", type=Path)
+    parser.add_argument("--panel-release-sha256")
+    parser.add_argument("--groq-key-fd", type=int)
     args = parser.parse_args()
     os.umask(0o077)
     app.require(
-        args.initial_key_fd != args.run_key_fd,
-        "two separate key descriptors are required",
+        args.initial_key_fd != args.run_key_fd
+        and args.groq_key_fd not in (args.initial_key_fd, args.run_key_fd),
+        "each credential requires a separate descriptor",
     )
     app.require(
         not any(
@@ -220,6 +286,8 @@ def main():
         return execute(
             args, metadata._key(args.initial_key_fd), metadata._key(args.run_key_fd)
         )
+    except metadata.MetadataError as exc:
+        raise SystemExit(f"WP3D stopped. {exc}.") from None
     except (
         OSError,
         ValueError,

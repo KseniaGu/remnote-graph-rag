@@ -28,6 +28,27 @@ def _is_digest(value):
     )
 
 
+def _persist_ledger(path, state):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, delete=False, encoding="utf-8"
+        ) as handle:
+            temporary = Path(handle.name)
+            json.dump(state, handle, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 class EvaluationGuard:
     def __init__(
         self,
@@ -289,24 +310,7 @@ class EvaluationGuard:
             self._unlock()
 
     def _persist(self):
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", dir=self.path.parent, delete=False, encoding="utf-8"
-            ) as handle:
-                temporary = Path(handle.name)
-                json.dump(self.state, handle, sort_keys=True)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self.path)
-            fd = os.open(self.path.parent, os.O_DIRECTORY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        _persist_ledger(self.path, self.state)
 
     def reserve(self, kind: str, *, provider: str = "", model: str = ""):
         if self._lock is None:
@@ -341,6 +345,10 @@ class EvaluationGuard:
 
     def provenance(self):
         return {"provider_attempts": self.attempts, "web_attempts": self.web_attempts}
+
+    @property
+    def total_attempts(self) -> int:
+        return self.attempts
 
     @property
     def active(self) -> bool:

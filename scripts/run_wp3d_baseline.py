@@ -1,4 +1,4 @@
-"""Preview or collect one approved baseline or Analyst retrieval candidate."""
+"""Preview or collect an approved guarded application trial."""
 
 import argparse
 import hashlib
@@ -29,6 +29,32 @@ from backend.utils.evaluation_transfer import TransferPolicy
 BASE = "cfa1d29c97efbbbacd241d58fde73bc45205951d"
 BASELINE_PLAN = "wp3d-full-baseline-plan-v1"
 CANDIDATE_PLAN = "wp3d-analyst-candidate-plan-v1"
+ANSWER_DEPTH_PLAN = "wp4-analyst-answer-depth-plan-v1"
+ANSWER_DEPTH_TASKS = ("local-explanation", "explain-to-map")
+ANSWER_DEPTH_ARMS = {"v6": "left", "v7": "right"}
+ANSWER_DEPTH_HASH_SEED = "0"
+FINAL_PANEL_PLAN = "wp4-final-application-panel-v1"
+FINAL_PANEL_AUTHORIZATION = "wp4-final-application-panel-live-v1"
+FINAL_PANEL_TASKS = (
+    "local-explanation",
+    "local-comparison",
+    "true-local-miss",
+    "clarify-ambiguity",
+    "direct-map",
+    "local-map-miss",
+    "stuck-quiz",
+    "explain-to-map",
+    "resolve-term",
+)
+FINAL_PANEL_CONTRACT = (
+    "7f92a477b9a2c48e22b87b4ee82755d9205e63e5deb1b47b78531f0bf6a5db8d"
+)
+FINAL_PANEL_DESCRIPTION = (
+    "44fe40c777a3ec394908d6764b206197519edb2da32ca7a03162ba2c6985da0d"
+)
+FINAL_PANEL_RECIPIENT = (
+    "e095bf53268da2fa3b82cabc26d43a9a9a30cf6e3c78b9e29fce0d7084f01e1f"
+)
 MODEL = "nvidia/nemotron-3.5-super-vl:free"
 UPSTREAM = "nvidia"
 ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
@@ -258,12 +284,47 @@ def suite_selection(task_ids=None):
     }
 
 
-def reviewed_selection(plan):
-    """Bind the whole-task scope and the candidate's separate comparison identity."""
-    candidate = plan.get("schema_version") == CANDIDATE_PLAN
+def answer_depth_comparison_sha256(plan):
+    """Validate the predeclared V1 comparison for this prompt-only arm."""
+    comparison = plan.get("comparison")
     require(
-        plan.get("schema_version") in (BASELINE_PLAN, CANDIDATE_PLAN)
-        and candidate == ("comparison" in plan)
+        isinstance(comparison, dict)
+        and set(comparison) == {"schema_version", "kind", "question", "treatment"}
+        and comparison["schema_version"] == "evaluation-comparison-declaration-v1"
+        and comparison["kind"] == "runtime"
+        and isinstance(comparison["question"], str)
+        and bool(comparison["question"].strip()),
+        "invalid answer-depth comparison declaration",
+    )
+    treatment = comparison["treatment"]
+    version = plan.get("analyst_prompt_version")
+    trial_id = plan.get("trial_id")
+    require(
+        isinstance(version, str)
+        and version in ANSWER_DEPTH_ARMS
+        and isinstance(trial_id, str)
+        and re.fullmatch(r"pair-[1-3]-" + version, trial_id)
+        and isinstance(treatment, dict)
+        and set(treatment) == {"field", "left", "right"}
+        and treatment["field"] == "prompts"
+        and all(is_digest(treatment[side]) for side in ANSWER_DEPTH_ARMS.values())
+        and treatment["left"] != treatment["right"]
+        and treatment[ANSWER_DEPTH_ARMS[version]]
+        == plan["effective_controls"]["prompts"],
+        "answer-depth treatment or trial differs from the approved Analyst prompt",
+    )
+    return content_sha256(comparison)
+
+
+def reviewed_selection(plan):
+    """Bind whole tasks and the comparison identity for the approved trial."""
+    schema = plan.get("schema_version")
+    candidate = schema == CANDIDATE_PLAN
+    answer_depth = schema == ANSWER_DEPTH_PLAN
+    panel = schema == FINAL_PANEL_PLAN
+    require(
+        schema in (BASELINE_PLAN, CANDIDATE_PLAN, ANSWER_DEPTH_PLAN, FINAL_PANEL_PLAN)
+        and (candidate or answer_depth) == ("comparison" in plan)
         and plan.get("status") == "reviewed"
         and plan.get("caps") == CAPS,
         "expected the reviewed application plan and limits",
@@ -271,6 +332,10 @@ def reviewed_selection(plan):
     comparison = plan.get("comparison")
     require(not candidate or isinstance(comparison, dict), "invalid comparison plan")
     task_ids = comparison.get("candidate_task_ids") if candidate else None
+    if panel:
+        task_ids = list(FINAL_PANEL_TASKS)
+    if answer_depth:
+        task_ids = list(ANSWER_DEPTH_TASKS)
     require(not candidate or isinstance(task_ids, list), "candidate needs whole tasks")
     suite, selection = suite_selection(task_ids)
     diagnostic_turns = [turn for turn in DIAGNOSTIC_TURNS if turn in selection["turns"]]
@@ -280,6 +345,18 @@ def reviewed_selection(plan):
         and plan.get("diagnostic_turn_ids") == diagnostic_turns,
         "approved task selection or capture differs",
     )
+    if answer_depth:
+        return suite, selection, answer_depth_comparison_sha256(plan)
+    if panel:
+        require(
+            len(selection["turns"]) == 15
+            and selection["contract_sha256"] == FINAL_PANEL_CONTRACT
+            and plan.get("daily_batch_limit") == SAME_DAY_ATTEMPTS
+            and plan.get("descriptive_registration_sha256") == FINAL_PANEL_DESCRIPTION
+            and plan.get("recipient_scope_sha256") == FINAL_PANEL_RECIPIENT,
+            "final panel scope or daily quota differs",
+        )
+        return suite, selection, plan["descriptive_registration_sha256"]
     if not candidate:
         return suite, selection, None
 
@@ -349,15 +426,32 @@ def source_controls(archive):
     }
 
 
-def environment():
+def worker_environment(schema=None):
+    if schema == ANSWER_DEPTH_PLAN:
+        return LOCAL_ENV | {"PYTHONHASHSEED": ANSWER_DEPTH_HASH_SEED}
+    return LOCAL_ENV
+
+
+def environment(schema=None):
     return {
         "python": sys.version.split()[0],
         "machine": os.uname().machine,
         "pins_sha256": content_sha256(
             sorted((item.metadata["Name"], item.version) for item in distributions())
         ),
-        "environment": LOCAL_ENV,
+        "environment": worker_environment(schema),
     }
+
+
+def checked_answer_depth_startup():
+    """Verify that the interpreter applied the trial's seed before computing hashes."""
+    seed = os.environ.get("PYTHONHASHSEED")
+    hash_randomization = sys.flags.hash_randomization
+    require(
+        seed == ANSWER_DEPTH_HASH_SEED and hash_randomization == 0,
+        "Analyst worker requires PYTHONHASHSEED=0 at interpreter startup",
+    )
+    return {"PYTHONHASHSEED": seed, "hash_randomization": hash_randomization}
 
 
 def verify_assets(assets):
@@ -577,7 +671,16 @@ def analyst_comparison_plan(draft, baseline, question):
 
 
 def preparation(
-    support, assets, scratch, key, diagnostics, candidate=False, *, preview=False
+    support,
+    assets,
+    scratch,
+    key,
+    diagnostics,
+    candidate=False,
+    *,
+    preview=False,
+    analyst_prompt_version=None,
+    panel_groq_key=None,
 ):
     from backend.configs.paths import PathSettings
     from backend.configs.search import KnowledgeGraphSearchSettings
@@ -622,7 +725,28 @@ def preparation(
                 "analyst_reranker_mode": "disabled",
             }
         )
+    if panel_groq_key is not None:
+        indexer.kg_search_settings = indexer.kg_search_settings.model_copy(
+            update={"visualizer_source_linked_focus": True}
+        )
     models, limits = support.settings(MODEL, key, encoder_path)
+    if panel_groq_key is not None:
+        from pydantic import SecretStr
+
+        from backend.configs.models import with_groq_control_roles
+
+        models = with_groq_control_roles(models, SecretStr(panel_groq_key))
+    if analyst_prompt_version is not None:
+        require(
+            not candidate
+            and analyst_prompt_version in ANSWER_DEPTH_ARMS
+            and models.analyst.prompt_version == "v6",
+            "answer-depth experiment requires the legacy Analyst v6 reference",
+        )
+        if analyst_prompt_version != models.analyst.prompt_version:
+            models.analyst = models.analyst.model_copy(
+                update={"prompt_version": analyst_prompt_version}
+            )
     storage = LocalStorageSettings(_env_file=None, storage_path=storage_path)
     storage_settings = StorageSettings(
         _env_file=None,
@@ -651,6 +775,10 @@ def preparation(
         "prepared application admission caps differ",
     )
     controls = prepared_application_controls(wrapper, split_settings=True)
+    if panel_groq_key is not None:
+        from scripts.wp4_final_panel import role_bindings
+
+        return indexer, wrapper, limits, role_bindings(wrapper, controls)
     roles, wire = support.preview_details(wrapper)
     require(
         all(roles[role]["request_timeout"] == CAPS["request_seconds"] for role in wire),
@@ -719,6 +847,15 @@ def fixed_role_serving(wire):
 
 
 def verify_role_serving(plan, wire):
+    if plan.get("schema_version") == FINAL_PANEL_PLAN:
+        from scripts.wp4_final_panel import serving_bindings
+
+        require(
+            plan["serving_evidence_policy"] == FIXED_ROUTE_EVIDENCE_POLICY
+            and plan["role_serving"] == serving_bindings(wire),
+            "approved mixed role serving differs",
+        )
+        return
     configured = fixed_role_serving(wire)
     roles = plan["role_serving"]
     require(
@@ -753,6 +890,21 @@ def load_transfer_policy(path, expected_sha=None):
     return policy
 
 
+def grant_limits(authorization):
+    if authorization == FINAL_PANEL_AUTHORIZATION:
+        from backend.evaluation.groq_application import (
+            PANEL_FREE_ATTEMPTS,
+            PANEL_TRIAL_MAX_USD,
+        )
+
+        return PANEL_FREE_ATTEMPTS, str(PANEL_TRIAL_MAX_USD)
+    require(
+        authorization == "one-wp3d-v5-full-application-run",
+        "invalid authorization scope",
+    )
+    return ATTEMPTS, CAPS["spend_usd"]
+
+
 def verified_grant(args, plan, plan_sha, selection, key):
     grant, grant_sha = read_private(args.grant)
     require(
@@ -763,8 +915,13 @@ def verified_grant(args, plan, plan_sha, selection, key):
     now = datetime.now(UTC)
     starts, ends = (utc_time(grant[field]) for field in ("starts_at", "ends_at"))
     collection_seconds = grant["collection_seconds"]
+    panel = plan.get("schema_version") == FINAL_PANEL_PLAN
+    authorization = (
+        FINAL_PANEL_AUTHORIZATION if panel else "one-wp3d-v5-full-application-run"
+    )
+    attempts, spend = grant_limits(authorization)
     require(
-        grant.get("authorization") == "one-wp3d-v5-full-application-run"
+        grant.get("authorization") == authorization
         and grant.get("plan_sha256") == plan_sha
         and is_digest(plan.get("transfer_policy_sha256"))
         and grant.get("transfer_policy_sha256") == plan["transfer_policy_sha256"]
@@ -778,8 +935,8 @@ def verified_grant(args, plan, plan_sha, selection, key):
         and type(collection_seconds) is int
         and 0 < collection_seconds <= 1800
         and now + timedelta(seconds=collection_seconds + GRACE_SECONDS) <= ends
-        and grant.get("spend_usd") == CAPS["spend_usd"]
-        and grant.get("allowed_attempts") == ATTEMPTS
+        and grant.get("spend_usd") == spend
+        and grant.get("allowed_attempts") == attempts
         and grant.get("grace_seconds") == GRACE_SECONDS,
         "grant does not cover this exact execution",
     )
@@ -805,7 +962,8 @@ def verified_grant(args, plan, plan_sha, selection, key):
     evidence_path = Path(grant["evidence_path"])
     evidence, evidence_sha = read_private(evidence_path)
     require(
-        evidence_sha == plan["authorization_evidence"] == grant["evidence_sha256"]
+        evidence_sha == grant["evidence_sha256"]
+        and (panel or evidence_sha == plan["authorization_evidence"])
         and evidence["identity"] == identity
         and evidence["endpoint"] == ENDPOINT
         and evidence.get("transfer_policy_sha256") == plan["transfer_policy_sha256"]
@@ -829,12 +987,17 @@ def verified_grant(args, plan, plan_sha, selection, key):
         ),
         "current serving, privacy, transfer, entitlement or spend proof is unavailable",
     )
+    if panel:
+        from scripts.wp4_final_panel import verify_release
+
+        args.panel_binding = verify_release(args, plan, grant, now)
     return grant, grant_sha, now + timedelta(seconds=collection_seconds)
 
 
 def claim_grant(ledger, grant_id, grant_sha):
     path = ledger.parent / f"wp3d-{grant_id}.claim"
-    with path.open("x", encoding="utf-8") as stream:
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
         stream.write(grant_sha + "\n")
         stream.flush()
         os.fsync(stream.fileno())
@@ -871,6 +1034,9 @@ def collect(args):
     from backend.utils.chat_limits import bind_evaluation_budget
 
     plan, plan_sha = read_private(args.plan)
+    schema = plan["schema_version"]
+    panel = schema == FINAL_PANEL_PLAN
+    startup = checked_answer_depth_startup() if schema == ANSWER_DEPTH_PLAN else None
     suite, selection, comparison_sha = reviewed_selection(plan)
     key = os.environ.get("OPENROUTER_API_KEY")
     require(
@@ -879,11 +1045,27 @@ def collect(args):
     )
     require(
         plan["workflow_code"] == source_controls(args.archive)
-        and plan["environment"] == environment()
+        and plan["environment"] == environment(schema)
         and plan["pilot_support_sha256"] == digest(args.pilot_support),
         "approved source, task selection, capture or runtime environment differs",
     )
     grant, grant_sha, deadline = verified_grant(args, plan, plan_sha, selection, key)
+    attempts, _ = grant_limits(grant["authorization"])
+    if panel:
+        from backend.evaluation.groq_application import (
+            PANEL_PAID_ATTEMPTS,
+            PANEL_TRIAL_MAX_USD,
+            GroqApplicationGuard,
+        )
+        from scripts.wp3d_quota_metadata import _key
+        from scripts.wp4_final_panel import admission, verify_descriptor
+
+        require(
+            type(args.groq_key_fd) is int, "a protected Groq descriptor is required"
+        )
+        release_sha, groq_key_sha = args.panel_binding
+        groq_key = _key(args.groq_key_fd)
+        verify_descriptor(groq_key, groq_key_sha)
     daily_batch_limit = approved_daily_batch_limit(plan, grant)
     started = monotonic()
     with ExitStack() as cleanup:
@@ -973,36 +1155,69 @@ def collect(args):
         scope = content_sha256(
             {"grant_sha256": grant_sha, "identity": grant["identity"]}
         )
-        with (
-            EvaluationGuard(
+        guard_args = {
+            "quota": initial_quota,
+            "max_attempts": attempts,
+            "quota_scope": scope,
+            "max_refreshes": len(refresh_paths),
+        }
+        if panel:
+            guard = GroqApplicationGuard(
                 ledger,
-                quota=initial_quota,
-                max_attempts=ATTEMPTS,
-                fixed_provider=UPSTREAM,
-                quota_scope=scope,
-                max_refreshes=len(refresh_paths),
-            ) as guard,
-            bind_evaluation_budget(guard),
-        ):
+                **guard_args,
+                paid_path=args.scratch / "groq-paid",
+                paid_attempts=PANEL_PAID_ATTEMPTS,
+                paid_ceiling=PANEL_TRIAL_MAX_USD,
+                expires_at=deadline,
+                # The suite adjudicates the actual rendered follow-up before admission.
+                approved_turns={
+                    (task.id, turn.id): None
+                    for task in suite.tasks
+                    if task.id in selection["tasks"]
+                    for turn in task.turns
+                },
+                transfer_policy_sha256=transfer_policy.sha256,
+                groq_key_sha256=groq_key_sha,
+                openrouter_key_sha256=grant["identity"]["key_sha256"],
+                panel_grant_sha256=grant_sha,
+                panel_trial=grant["trial"],
+            )
+        else:
+            guard = EvaluationGuard(ledger, **guard_args, fixed_provider=UPSTREAM)
+        with guard, bind_evaluation_budget(guard):
             day = guard.state["days"][guard.day]
             before = len(day["reservations"])
             require(
-                day["ceiling"] - before >= ATTEMPTS,
+                day["ceiling"] - before >= attempts,
                 "initial quota and ledger cannot cover the full allowance",
             )
+            prompt_selection = (
+                {"analyst_prompt_version": plan["analyst_prompt_version"]}
+                if schema == ANSWER_DEPTH_PLAN
+                else {}
+            )
+            if panel:
+                marker = admission(
+                    ledger,
+                    grant["trial"],
+                    release_sha,
+                    recovery="interrupted_execution" in plan,
+                )
+                prompt_selection["panel_groq_key"] = groq_key
             indexer, wrapper, limits, loaded = preparation(
                 support,
                 plan["assets"],
                 args.scratch,
                 key,
                 plan["diagnostic_turn_ids"],
-                comparison_sha is not None,
+                schema == CANDIDATE_PLAN,
+                **prompt_selection,
             )
             require(
                 all(plan[field] == value for field, value in loaded.items()),
                 "loaded workflow differs from the approved wire and settings",
             )
-            verify_role_serving(plan, loaded["wire"])
+            verify_role_serving(plan, loaded["roles"] if panel else loaded["wire"])
             baseline = plan["asset_controls"] | {
                 "workflow_code": plan["workflow_code"],
                 "serving_evidence_policy": plan["serving_evidence_policy"],
@@ -1010,6 +1225,10 @@ def collect(args):
                 "transfer_policy_sha256": transfer_policy.sha256,
                 "capture_contract": capture_contract(),
             }
+            if panel:
+                baseline["panel_grant_sha256"] = grant_sha
+                baseline["panel_release_sha256"] = release_sha
+                baseline["panel_trial"] = grant["trial"]
             controls = dict(loaded["effective_controls"])
             for field in ("model_admission", "retrieval_configuration"):
                 baseline[field] = controls.pop(field)
@@ -1019,7 +1238,9 @@ def collect(args):
                 storage_backend="local",
                 environment=content_sha256(plan["environment"]),
                 evidence_semantics=EVIDENCE_SEMANTICS,
-                routing_policy=ROUTING_POLICY,
+                routing_policy=(
+                    content_sha256(plan["role_serving"]) if panel else ROUTING_POLICY
+                ),
                 cache_state="warm",
                 timing_boundary="reflex_application",
                 task_ids=selection["tasks"],
@@ -1035,7 +1256,8 @@ def collect(args):
                 refresh_paths,
                 deadline,
             )
-            support.enforce_transport(guard, MODEL, UPSTREAM)
+            if not panel:
+                support.enforce_transport(guard, MODEL, UPSTREAM)
             stop_on_unavailable_route(guard)
             require(
                 min(guard.fresh_seconds(), (deadline - guard._clock()).total_seconds())
@@ -1043,6 +1265,8 @@ def collect(args):
                 "initial observation or grant is too old to start",
             )
             claim_grant(ledger, grant["identity"]["grant_id"], grant_sha)
+            if panel:
+                claim_grant(ledger, marker, release_sha)
             try:
                 result = run_reflex_task_benchmark(
                     output,
@@ -1071,9 +1295,26 @@ def collect(args):
                 accounted = (
                     ledger_after is not None and ledger_after - before == guard.attempts
                 )
+                if panel:
+                    try:
+                        settled = sorted(guard.paid_path.glob("*.settled.json"))
+                        reserved = sorted(guard.paid_path.glob("*.reserved.json"))
+                        accounted = bool(
+                            accounted
+                            and len(reserved) == len(settled) == len(guard.receipts)
+                            and [json.loads(path.read_bytes()) for path in settled]
+                            == guard.receipts
+                        )
+                    except (OSError, ValueError):
+                        accounted = False
                 receipt = {
                     "grant_sha256": grant_sha,
                     "plan_sha256": plan_sha,
+                    **(
+                        {"trial_id": plan["trial_id"], "interpreter_startup": startup}
+                        if startup is not None
+                        else {}
+                    ),
                     **(
                         {"comparison_plan_sha256": comparison_sha}
                         if comparison_sha is not None
@@ -1093,7 +1334,7 @@ def collect(args):
                     "quota_source": QUOTA_SOURCE,
                     "elapsed_seconds": monotonic() - started,
                     "application_deadline": deadline.isoformat(),
-                    "allowed_attempts": ATTEMPTS,
+                    "allowed_attempts": attempts,
                     "daily_batch_limit": daily_batch_limit,
                     "effective_daily_ceiling_before": day["ceiling"],
                     "effective_daily_ceiling_after": durable.get("ceiling"),
@@ -1109,6 +1350,9 @@ def collect(args):
                 }
                 _write_json(args.scratch / "execution-receipt.json", receipt)
                 require(accounted, "guard and durable reservations differ")
+            if panel:
+                require(result["registered"], "final panel trial did not register")
+                claim_grant(ledger, f"{marker}-reconciled", release_sha)
             print(
                 json.dumps({"registered": result["registered"], "output": str(output)})
             )
@@ -1129,6 +1373,9 @@ def main(argv=None):
     for field in ("plan", "grant"):
         modes.choices["collect"].add_argument(f"--{field}", type=Path, required=True)
     modes.choices["collect"].add_argument("--grant-sha256", required=True)
+    modes.choices["collect"].add_argument("--panel-release", type=Path)
+    modes.choices["collect"].add_argument("--panel-release-sha256")
+    modes.choices["collect"].add_argument("--groq-key-fd", type=int)
     args = parser.parse_args(argv)
     os.umask(0o077)
     require(

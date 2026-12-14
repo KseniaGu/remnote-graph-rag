@@ -18,34 +18,58 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
+from enum import StrEnum
 from pathlib import Path
 from time import monotonic, sleep
 
 from backend.evaluation.request_guard import QUOTA_MAX_AGE, EvaluationGuardUnavailable
 from scripts.run_wp3d_baseline import (
+    ANSWER_DEPTH_PLAN,
     AS_BYTES,
-    ATTEMPTS,
     CAPS,
+    FINAL_PANEL_AUTHORIZATION,
+    FINAL_PANEL_PLAN,
     GRACE_SECONDS,
-    LOCAL_ENV,
     MODEL,
     QUOTA_SOURCE,
     TURN_WINDOW,
     UPSTREAM,
     approved_daily_batch_limit,
+    grant_limits,
     is_digest,
     private,
+    read_private,
     require,
     utc_time,
+    worker_environment,
 )
 
 AUTHORIZATION = "wp3d-key-quota-metadata-only-v1"
 KEY_ENDPOINT = "https://openrouter.ai/api/v1/key"
 SCHEDULE = (480, 1020)
 STARTUP_MAX = 60
-REQUEST_SECONDS = 5
+REQUEST_SECONDS = 15
+CREDENTIAL_SECONDS = 5
 CLOCK_SKEW = 5
 MAX_BODY = 16_384
+
+
+class MetadataFailure(StrEnum):
+    DEADLINE = "deadline or socket timeout"
+    TRANSPORT = "network or protocol failure"
+    RATE_LIMIT = "HTTP rate limit"
+    HTTP_REJECTION = "HTTP rejection"
+    RESPONSE = "ineligible or malformed response"
+    EVIDENCE = "quota evidence invalid or unavailable"
+    ADMISSION = "quota admission failed"
+    SLOT = "quota slot unavailable or already claimed"
+
+
+class MetadataError(EvaluationGuardUnavailable):
+    def __init__(self, reason: MetadataFailure, *, phase=""):
+        self.reason = reason
+        prefix = f"{phase} key metadata" if phase else "key metadata"
+        super().__init__(f"{prefix}: {reason}")
 
 
 @dataclass(frozen=True)
@@ -210,12 +234,12 @@ def load_approval(path, expected, key):
 
 
 @contextmanager
-def _time_limit(reason):
+def _time_limit(seconds, failure):
     def expired(_signal, _frame):
-        raise EvaluationGuardUnavailable(reason)
+        raise failure
 
     previous = signal.signal(signal.SIGALRM, expired)
-    signal.setitimer(signal.ITIMER_REAL, REQUEST_SECONDS)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
         yield
     finally:
@@ -225,7 +249,7 @@ def _time_limit(reason):
 
 def fetch_key_metadata(key):
     """Read the fixed HTTPS key resource once with a total deadline and byte limit."""
-    with _time_limit("key metadata request exceeded its time limit"):
+    with _time_limit(REQUEST_SECONDS, MetadataError(MetadataFailure.DEADLINE)):
         return _fetch_key_metadata(key)
 
 
@@ -248,29 +272,31 @@ def _fetch_key_metadata(key):
                 },
             )
             response = connection.getresponse()
-            require(response.status != 429, "key metadata capacity stop")
-            require(
-                response.status == 200
-                and response.getheader("Content-Type", "")
-                .split(";", 1)[0]
-                .lower()
-                .strip()
+            if response.status == 429:
+                raise MetadataError(MetadataFailure.RATE_LIMIT)
+            if response.status != 200:
+                raise MetadataError(MetadataFailure.HTTP_REJECTION)
+            if not (
+                response.getheader("Content-Type", "").split(";", 1)[0].lower().strip()
                 == "application/json"
                 and response.getheader("Content-Encoding", "identity") == "identity"
-                and response.getheader("Age", "0") == "0",
-                "key metadata response is unavailable or ineligible",
-            )
+                and response.getheader("Age", "0") == "0"
+            ):
+                raise MetadataError(MetadataFailure.RESPONSE)
             payload = response.read(MAX_BODY + 1)
-            require(
-                len(payload) <= MAX_BODY, "key metadata response exceeds its byte limit"
-            )
-            return response.getheader("Date"), _json_object(payload)
+            if len(payload) > MAX_BODY:
+                raise MetadataError(MetadataFailure.RESPONSE)
+            date = response.getheader("Date")
         finally:
             connection.close()
+    except TimeoutError:
+        raise MetadataError(MetadataFailure.DEADLINE) from None
     except (OSError, http.client.HTTPException, ValueError):
-        raise EvaluationGuardUnavailable(
-            "key metadata request or response failed"
-        ) from None
+        raise MetadataError(MetadataFailure.TRANSPORT) from None
+    try:
+        return date, _json_object(payload)
+    except (ValueError, EvaluationGuardUnavailable):
+        raise MetadataError(MetadataFailure.RESPONSE) from None
 
 
 def _publish(path, row):
@@ -302,6 +328,7 @@ def _claim_path(path):
 
 
 def _read_slot(config, path, key, fetch, deadline):
+    phase = "initial" if path == config.initial_quota else "refresh"
     # Claim before transport. An interrupted or uncertain GET cannot be retried.
     try:
         _publish(
@@ -309,22 +336,28 @@ def _read_slot(config, path, key, fetch, deadline):
             {"approval_sha256": config.approval_sha256, "slot": path.name},
         )
     except FileExistsError:
-        raise EvaluationGuardUnavailable(
-            "quota metadata slot is already claimed"
-        ) from None
-    return _observe(config, key, fetch, deadline)
+        raise MetadataError(MetadataFailure.SLOT, phase=phase) from None
+    try:
+        return _observe(config, key, fetch, deadline)
+    except MetadataError as exc:
+        raise MetadataError(exc.reason, phase=phase) from None
 
 
 def _observe(config, key, fetch, deadline):
     started = datetime.now(UTC)
     tick = monotonic()
-    require(
-        started + timedelta(seconds=REQUEST_SECONDS)
-        <= min(config.ends, config.reset, deadline),
-        "insufficient time for a key metadata request",
-    )
+    if started + timedelta(seconds=REQUEST_SECONDS) > min(
+        config.ends, config.reset, deadline
+    ):
+        raise MetadataError(MetadataFailure.DEADLINE)
     date, payload = fetch(key)
     completed = datetime.now(UTC)
+    elapsed = monotonic() - tick
+    if (
+        completed - started > timedelta(seconds=REQUEST_SECONDS)
+        or elapsed > REQUEST_SECONDS
+    ):
+        raise MetadataError(MetadataFailure.DEADLINE)
     try:
         server_time = parsedate_to_datetime(date)
         counts = payload["data"]["free_model_daily_requests"]
@@ -332,10 +365,9 @@ def _observe(config, key, fetch, deadline):
             counts[name] for name in ("used", "limit", "remaining")
         )
         require(
-            timedelta(0) <= completed - started <= timedelta(seconds=REQUEST_SECONDS)
-            and 0 <= monotonic() - tick <= REQUEST_SECONDS
-            and abs((completed - started).total_seconds() - (monotonic() - tick))
-            <= CLOCK_SKEW
+            timedelta(0) <= completed - started
+            and 0 <= elapsed
+            and abs((completed - started).total_seconds() - elapsed) <= CLOCK_SKEW
             and server_time.utcoffset() == timedelta(0)
             and started - timedelta(seconds=CLOCK_SKEW)
             <= server_time
@@ -357,10 +389,14 @@ def _observe(config, key, fetch, deadline):
             and used + remaining == limit,
             "key metadata freshness, pool, units, reset or integer request counts differ",
         )
-    except (AttributeError, KeyError, TypeError, ValueError):
-        raise EvaluationGuardUnavailable(
-            "authoritative free-request counter is unavailable"
-        ) from None
+    except (
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        EvaluationGuardUnavailable,
+    ):
+        raise MetadataError(MetadataFailure.EVIDENCE) from None
     return {
         **config.identity,
         "source": QUOTA_SOURCE,
@@ -380,14 +416,14 @@ def _observe(config, key, fetch, deadline):
 
 def publish_initial(config, key, *, fetch=None):
     now = datetime.now(UTC)
-    require(
-        not os.path.lexists(config.initial_quota)
-        and all(not os.path.lexists(slot) for slot in config.refresh_files)
-        and now
-        + timedelta(seconds=STARTUP_MAX + config.collection_seconds + GRACE_SECONDS)
-        <= min(config.ends, config.reset),
-        "initial slot or enough approved time is unavailable",
-    )
+    if any(
+        os.path.lexists(slot) for slot in (config.initial_quota, *config.refresh_files)
+    ):
+        raise MetadataError(MetadataFailure.SLOT, phase="initial")
+    if now + timedelta(
+        seconds=STARTUP_MAX + config.collection_seconds + GRACE_SECONDS
+    ) > min(config.ends, config.reset):
+        raise MetadataError(MetadataFailure.DEADLINE, phase="initial")
     row = _read_slot(
         config, config.initial_quota, key, fetch or fetch_key_metadata, config.ends
     )
@@ -428,13 +464,14 @@ def run_schedule(config, key, deadline, *, poll, wait=sleep, fetch=None):
             offset, path = next_slot
             remaining = (observed + timedelta(seconds=offset) - now).total_seconds()
             if remaining <= 0:
-                require(
-                    remaining >= -CLOCK_SKEW
-                    and not os.path.lexists(path)
+                if remaining < -CLOCK_SKEW:
+                    raise MetadataError(MetadataFailure.DEADLINE, phase="refresh")
+                if not (
+                    not os.path.lexists(path)
                     and path.parent.resolve() == path.parent
-                    and private(path.parent, directory=True),
-                    "scheduled metadata slot is late or already present",
-                )
+                    and private(path.parent, directory=True)
+                ):
+                    raise MetadataError(MetadataFailure.SLOT, phase="refresh")
                 row = _read_slot(
                     config, path, key, fetch or fetch_key_metadata, deadline
                 )
@@ -460,12 +497,12 @@ def _checked_grant(config, path, expected):
     now = datetime.now(UTC)
     deadline = now + timedelta(seconds=config.collection_seconds)
     start, end = (utc_time(row[field]) for field in ("starts_at", "ends_at"))
+    attempts, spend = grant_limits(row["authorization"])
     require(
         all(
             not path.is_relative_to(root)
             for root in (config.scratch, config.ledger.parent)
         )
-        and row["authorization"] == "one-wp3d-v5-full-application-run"
         and row["identity"] == config.identity
         and row["scratch"] == str(config.scratch)
         and row["ledger"] == str(config.ledger)
@@ -473,11 +510,11 @@ def _checked_grant(config, path, expected):
         and row["initial_quota_sha256"] == initial_sha
         and row["refresh_files"] == list(map(str, config.refresh_files))
         and row["collection_seconds"] == config.collection_seconds
-        and row["allowed_attempts"] == ATTEMPTS
+        and row["allowed_attempts"] == attempts
         and type(row["demo_reserve"]) is int
         and row["demo_reserve"] >= 20
         and row["grace_seconds"] == GRACE_SECONDS
-        and row["spend_usd"] == CAPS["spend_usd"]
+        and row["spend_usd"] == spend
         and start <= now < end <= min(config.ends, config.reset)
         and timedelta(0) <= now - observed <= timedelta(seconds=STARTUP_MAX)
         and deadline + timedelta(seconds=GRACE_SECONDS) <= end
@@ -487,14 +524,29 @@ def _checked_grant(config, path, expected):
         ),
         "application grant, slots or startup window differs from metadata approval",
     )
-    return deadline
+    return deadline, row["plan_sha256"]
 
 
 def run_operator(config, key, args):
     """Keep the metadata helper outside the application worker and stop both together."""
-    deadline = _checked_grant(config, args.grant, args.grant_sha256)
+    deadline, approved_plan_sha = _checked_grant(config, args.grant, args.grant_sha256)
+    plan, plan_sha = read_private(args.plan)
+    require(plan_sha == approved_plan_sha, "worker plan differs from the grant")
+    schema = plan["schema_version"]
+    grant, _ = _read_control(args.grant, args.grant_sha256)
+    panel = schema == FINAL_PANEL_PLAN
+    require(
+        panel == (grant["authorization"] == FINAL_PANEL_AUTHORIZATION),
+        "worker and grant panel scopes differ",
+    )
+    controls = worker_environment(schema)
+    if schema == ANSWER_DEPTH_PLAN:
+        require(
+            (plan.get("environment") or {}).get("environment") == controls,
+            "reviewed Analyst worker environment differs",
+        )
     environment = {
-        **LOCAL_ENV,
+        **controls,
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "OPENBLAS_NUM_THREADS": "2",
         "OPENROUTER_API_KEY": key,
@@ -540,6 +592,7 @@ def run_operator(config, key, args):
         args.grant_sha256,
     ]
     child = None
+    groq_fd = None
     interrupted = False
 
     def defer_interrupt(_signum, _frame):
@@ -547,12 +600,38 @@ def run_operator(config, key, args):
         interrupted = True
 
     try:
+        if panel:
+            groq_fd, writer = os.pipe()
+            try:
+                os.write(writer, args.panel_groq_key.encode("ascii") + b"\n")
+            finally:
+                os.close(writer)
+            command.extend(
+                (
+                    "--panel-release",
+                    str(args.panel_release),
+                    "--panel-release-sha256",
+                    args.panel_release_sha256,
+                    "--groq-key-fd",
+                    str(groq_fd),
+                )
+            )
         # An interrupt during Popen must not orphan the new process group.
         handlers = {}
         try:
             for signum in (signal.SIGINT, signal.SIGTERM):
                 handlers[signum] = signal.signal(signum, defer_interrupt)
-            child = subprocess.Popen(command, env=environment, start_new_session=True)
+            if groq_fd is None:
+                child = subprocess.Popen(
+                    command, env=environment, start_new_session=True
+                )
+            else:
+                child = subprocess.Popen(
+                    command,
+                    env=environment,
+                    start_new_session=True,
+                    pass_fds=(groq_fd,),
+                )
         finally:
             for signum, handler in handlers.items():
                 signal.signal(signum, handler)
@@ -560,6 +639,8 @@ def run_operator(config, key, args):
             raise KeyboardInterrupt
         return run_schedule(config, key, deadline, poll=child.poll)
     finally:
+        if groq_fd is not None:
+            os.close(groq_fd)
         if child is not None and child.poll() is None:
             with suppress(ProcessLookupError):
                 os.killpg(child.pid, signal.SIGINT)
@@ -574,7 +655,12 @@ def run_operator(config, key, args):
 def _key(fd):
     require(fd >= 3, "an approved inherited credential file descriptor is required")
     with (
-        _time_limit("approved credential descriptor exceeded its time limit"),
+        _time_limit(
+            CREDENTIAL_SECONDS,
+            EvaluationGuardUnavailable(
+                "approved credential descriptor exceeded its time limit"
+            ),
+        ),
         os.fdopen(fd, "rb") as stream,
     ):
         value = stream.readline(514).removesuffix(b"\n")
@@ -623,9 +709,16 @@ def main(argv=None):
             publish_initial(config, key)
             return 0
         return run_operator(config, key, args)
-    except EvaluationGuardUnavailable as exc:
+    except MetadataError as exc:
         print(str(exc), file=sys.stderr)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        EvaluationGuardUnavailable,
+    ):
         print("invalid or unavailable quota metadata control", file=sys.stderr)
     except KeyboardInterrupt:
         print("quota metadata procedure interrupted", file=sys.stderr)

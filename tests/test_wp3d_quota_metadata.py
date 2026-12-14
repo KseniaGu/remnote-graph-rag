@@ -7,6 +7,7 @@ import pytest
 
 from backend.evaluation.request_guard import EvaluationGuard, EvaluationGuardUnavailable
 from scripts.run_wp3d_baseline import (
+    BASELINE_PLAN,
     MODEL,
     QUOTA_SOURCE,
     UPSTREAM,
@@ -272,10 +273,20 @@ def test_first_unusable_refresh_stops_without_second_read(inputs, failure):
 
 
 @pytest.mark.parametrize(
-    "fault", [None, "capacity", "redirect", "oversize", "cached", "network"]
+    ("fault", "reason"),
+    [
+        (None, None),
+        ("capacity", "HTTP rate limit"),
+        ("redirect", "HTTP rejection"),
+        ("oversize", "ineligible or malformed response"),
+        ("cached", "ineligible or malformed response"),
+        ("malformed", "ineligible or malformed response"),
+        ("network", "network or protocol failure"),
+        ("socket_timeout", "deadline or socket timeout"),
+    ],
 )
 def test_https_transport_has_one_pinned_get_and_no_redirect_or_retry(
-    inputs, monkeypatch, fault
+    inputs, monkeypatch, fault, reason
 ):
     metadata, clock, _, _, _, _, _ = inputs
     events = []
@@ -285,7 +296,7 @@ def test_https_transport_has_one_pinned_get_and_no_redirect_or_retry(
 
         def __init__(self, host, *, timeout, context):
             assert host == "openrouter.ai"
-            assert timeout == 5
+            assert timeout == 15
             assert context.check_hostname
             events.append("open")
 
@@ -296,6 +307,8 @@ def test_https_transport_has_one_pinned_get_and_no_redirect_or_retry(
             assert headers["Cache-Control"] == "no-cache, no-store"
             if fault == "network":
                 raise OSError("raw transport diagnostic")
+            if fault == "socket_timeout":
+                raise TimeoutError("raw transport diagnostic")
 
         def getresponse(self):
             events.append("response")
@@ -312,7 +325,9 @@ def test_https_transport_has_one_pinned_get_and_no_redirect_or_retry(
         def read(self, count):
             assert count == metadata.MAX_BODY + 1
             events.append("read")
-            return b" " * count if fault == "oversize" else b"{}"
+            if fault == "oversize":
+                return b" " * count
+            return b"raw transport diagnostic" if fault == "malformed" else b"{}"
 
         def close(self):
             events.append("close")
@@ -321,25 +336,154 @@ def test_https_transport_has_one_pinned_get_and_no_redirect_or_retry(
     if fault:
         with pytest.raises(EvaluationGuardUnavailable, match="key metadata") as error:
             metadata.fetch_key_metadata(KEY)
+        assert str(error.value) == f"key metadata: {reason}"
         assert KEY not in str(error.value)
         assert "raw transport diagnostic" not in str(error.value)
     else:
         assert metadata.fetch_key_metadata(KEY)[1] == {}
     assert events.count("request") == 1
     assert events[-1] == "close"
-    if fault in {"capacity", "redirect", "cached", "network"}:
+    if fault in {"capacity", "redirect", "cached", "network", "socket_timeout"}:
         assert "read" not in events
 
 
-def launch_arguments(config, approval, write, now, *, change=None):
+def test_http_and_credential_timers_are_separate(inputs, monkeypatch):
+    import os
+
+    metadata = inputs[0]
+    timers = []
+    monkeypatch.setattr(
+        metadata.signal, "setitimer", lambda _, seconds: timers.append(seconds)
+    )
+    monkeypatch.setattr(metadata, "_fetch_key_metadata", lambda key: key)
+    assert metadata.fetch_key_metadata(KEY) == KEY
+    reader, writer = os.pipe()
+    with os.fdopen(writer, "wb") as stream:
+        stream.write(f"{KEY}\n".encode())
+    assert metadata._key(reader) == KEY
+    assert timers == [15, 0, 5, 0]
+
+
+def test_valid_slow_initial_read_is_admitted(inputs):
+    metadata, clock, approval, _, write, fetch, calls = inputs
+    path, sha = write("approval.json", approval)
+    config = metadata.load_approval(path, sha, KEY)
+
+    def slow(key):
+        clock.advance(4)
+        return fetch(key)
+
+    receipt = metadata.publish_initial(config, KEY, fetch=slow)
+    quota, _ = read_quota(receipt, config.identity, 20)
+    assert quota["remaining_requests"] == 155
+    assert calls == [4] and clock.elapsed == 8
+    assert metadata._claim_path(receipt).is_file()
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("late", "deadline or socket timeout"),
+        ("transport", "network or protocol failure"),
+    ],
+)
+def test_finalizer_reports_safe_initial_failure_without_launch_or_replay(
+    inputs, monkeypatch, fault, reason
+):
+    import sys
+
+    from scripts import finalize_wp3d_grant as finalizer
+
+    metadata, clock, approval, _, write, _, _ = inputs
+    path, sha = write("approval.json", approval)
+    config = metadata.load_approval(path, sha, KEY)
+    requests = []
+
+    class Connection:
+        def __init__(self, *_, **_options):
+            pass
+
+        def request(self, *_args, **_kwargs):
+            requests.append(1)
+            if fault == "transport":
+                raise OSError("raw transport diagnostic")
+            clock.advance(16)
+
+        def getresponse(self):
+            return self
+
+        status = 200
+
+        def getheader(self, name, default=None):
+            return {
+                "Date": format_datetime(clock.now(UTC), usegmt=True),
+                "Content-Type": "application/json",
+            }.get(name, default)
+
+        def read(self, _count):
+            return b'{"data":{"free_model_daily_requests":{"used":5,"limit":160,"remaining":155}}}'
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(metadata.http.client, "HTTPSConnection", Connection)
+    monkeypatch.setattr(metadata, "_key", lambda _: KEY)
+    monkeypatch.setattr(finalizer, "prepare", lambda *_: (config, {}, {}))
+    monkeypatch.setattr(finalizer, "bind", lambda *_: pytest.fail("grant publication"))
+    monkeypatch.setattr(
+        metadata, "run_operator", lambda *_: pytest.fail("worker launch")
+    )
+    monkeypatch.setattr(metadata.os, "umask", lambda _: None)
+    monkeypatch.delenv("OFFLINE_NETWORK_LOG", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["finalize"]
+        + [
+            item
+            for field in (
+                "approval",
+                "template",
+                "grant",
+                "archive",
+                "pilot-support",
+                "plan",
+                "approval-sha256",
+                "template-sha256",
+                "cpuset",
+            )
+            for item in (f"--{field}", "fixture")
+        ]
+        + ["--initial-key-fd", "3", "--run-key-fd", "4"],
+    )
+
+    with pytest.raises(SystemExit) as first:
+        finalizer.main()
+    assert str(first.value) == f"WP3D stopped. initial key metadata: {reason}."
+    assert "raw transport diagnostic" not in str(first.value) and KEY not in str(
+        first.value
+    )
+    with pytest.raises(
+        SystemExit, match="initial key metadata: quota slot unavailable"
+    ):
+        finalizer.main()
+    assert requests == [1]
+    assert metadata._claim_path(config.initial_quota).is_file()
+    assert not config.initial_quota.exists()
+    assert not config.ledger.exists()
+
+
+def launch_arguments(config, approval, write, now, *, change=None, plan=None):
     from types import SimpleNamespace
 
+    plan_path, plan_sha = write("plan.json", plan or {"schema_version": BASELINE_PLAN})
     grant = {
         "authorization": "one-wp3d-v5-full-application-run",
         "identity": approval["identity"],
         "scratch": str(config.scratch),
         "ledger": str(config.ledger),
         "initial_quota": str(config.initial_quota),
+        "plan_sha256": plan_sha,
         "initial_quota_sha256": hashlib.sha256(
             config.initial_quota.read_bytes()
         ).hexdigest(),
@@ -362,7 +506,7 @@ def launch_arguments(config, approval, write, now, *, change=None):
         cpuset="0,1",
         archive=path.parent / "source.tar",
         pilot_support=path.parent / "pilot.py",
-        plan=path.parent / "plan.json",
+        plan=plan_path,
     )
 
 
@@ -372,6 +516,7 @@ def launch_arguments(config, approval, write, now, *, change=None):
         None,
         "capacity",
         "different_grant",
+        "different_plan",
         "late_start",
         "clock_jump",
         "spawn_interruption",
@@ -398,6 +543,9 @@ def test_operator_supervises_existing_launcher_and_stops_with_it(
         if fault == "different_grant"
         else None,
     )
+    if fault == "different_plan":
+        write("plan.json", {"schema_version": BASELINE_PLAN, "changed": True})
+    monkeypatch.setenv("PYTHONHASHSEED", "37")
 
     commands = []
     stopped = []
@@ -422,6 +570,7 @@ def test_operator_supervises_existing_launcher_and_stops_with_it(
         assert command[command.index("--grant-sha256") + 1] == args.grant_sha256
         assert "--as=5368709120:5368709120" in command
         assert env["PYTHON_DOTENV_DISABLED"] == "1"
+        assert "PYTHONHASHSEED" not in env
         if fault == "spawn_interruption":
             signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
         return Child()
@@ -429,7 +578,7 @@ def test_operator_supervises_existing_launcher_and_stops_with_it(
     def request(key):
         if fault == "capacity":
             calls.append(clock.elapsed)
-            raise EvaluationGuardUnavailable("key metadata capacity stop")
+            raise metadata.MetadataError(metadata.MetadataFailure.RATE_LIMIT)
         return fetch(key)
 
     def wait(seconds):
@@ -459,9 +608,11 @@ def test_operator_supervises_existing_launcher_and_stops_with_it(
         assert len(commands) == 1 and calls == [0]
         assert stopped == [(123, signal.SIGINT)]
     else:
-        with pytest.raises(EvaluationGuardUnavailable):
+        with pytest.raises(EvaluationGuardUnavailable) as failure:
             metadata.run_operator(config, KEY, args)
-        if fault in {"different_grant", "late_start"}:
+        if fault == "capacity":
+            assert str(failure.value) == "refresh key metadata: HTTP rate limit"
+        if fault in {"different_grant", "different_plan", "late_start"}:
             assert commands == stopped == []
             assert calls == [0]
         else:
@@ -531,11 +682,7 @@ def test_supervised_command_runs_launcher_with_two_guarded_refreshes(
     output = scratch / "application"
     for folder in ("home", "tmp", "cache", "hf", "nltk"):
         (scratch / folder).mkdir(mode=0o700)
-    args = launch_arguments(
-        config, approval, write, clock.now(), change=("output", str(output))
-    )
     support_file, support_sha = write("support.json", {})
-    args.pilot_support = support_file
     identifiers = launcher.suite_selection()[1]
 
     policy_path, policy_digest = write(
@@ -563,9 +710,13 @@ def test_supervised_command_runs_launcher_with_two_guarded_refreshes(
             "retrieval_configuration": {},
         },
     }
-    args.plan, _ = write(
-        "plan.json",
-        {
+    args = launch_arguments(
+        config,
+        approval,
+        write,
+        clock.now(),
+        change=("output", str(output)),
+        plan={
             **loaded,
             "schema_version": "wp3d-full-baseline-plan-v1",
             "status": "reviewed",
@@ -589,9 +740,10 @@ def test_supervised_command_runs_launcher_with_two_guarded_refreshes(
             "authorization_evidence": "6" * 64,
         },
     )
+    args.pilot_support = support_file
     monkeypatch.setattr(launcher, "source_controls", lambda _: {})
     monkeypatch.setattr(launcher, "verify_assets", lambda _: {})
-    monkeypatch.setattr(launcher, "environment", dict)
+    monkeypatch.setattr(launcher, "environment", lambda _: {})
     monkeypatch.setattr(
         launcher,
         "load_pilot_support",

@@ -379,6 +379,7 @@ def test_collect_entrypoint_saves_prefix_with_durable_accounting(
     }
     grant_id = "synthetic-entrypoint"
     grant = {
+        "authorization": "one-wp3d-v5-full-application-run",
         "identity": {"grant_id": grant_id},
         "collection_seconds": 1800,
         "ledger": str(ledger),
@@ -399,7 +400,7 @@ def test_collect_entrypoint_saves_prefix_with_durable_accounting(
     indexer = SimpleNamespace(kg_search_settings={})
     monkeypatch.setattr(launcher, "read_private", lambda _: (plan, "1" * 64))
     monkeypatch.setattr(launcher, "source_controls", lambda _: {})
-    monkeypatch.setattr(launcher, "environment", dict)
+    monkeypatch.setattr(launcher, "environment", lambda _: {})
     monkeypatch.setattr(launcher, "verify_assets", lambda _: {})
     monkeypatch.setattr(
         launcher,

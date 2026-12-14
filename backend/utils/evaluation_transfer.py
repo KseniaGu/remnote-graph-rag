@@ -98,8 +98,12 @@ def bind_transfer_policy(policy):
         _POLICY.reset(token)
 
 
+def current_transfer_policy():
+    return _POLICY.get()
+
+
 def transfer_policy_active():
-    return _POLICY.get() is not None
+    return current_transfer_policy() is not None
 
 
 def redact(text):

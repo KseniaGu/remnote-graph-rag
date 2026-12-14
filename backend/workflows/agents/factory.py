@@ -78,6 +78,28 @@ class AgentsFactory:
         )
 
         evaluation_budget = current_evaluation_budget()
+        qualification_clients = getattr(
+            evaluation_budget, "qualification_clients", None
+        )
+        if provider == LLMProviderType.groq:
+            if qualification_clients is None:
+                raise EvaluationBudgetUnavailable(
+                    "Groq requires the joint application guard"
+                )
+            sync_client, async_client = qualification_clients(model_settings, api_key)
+            return ChatOpenAI(
+                model=model_settings.model_name,
+                api_key=api_key,
+                reasoning_effort=model_settings.reasoning_effort,
+                timeout=model_settings.request_timeout,
+                use_responses_api=False,
+                disable_streaming=True,
+                max_retries=0,
+                cache=False,
+                http_client=sync_client,
+                http_async_client=async_client,
+                **model_settings.openai_chat_params(),
+            )
         if evaluation_budget is not None:
             if provider != LLMProviderType.openrouter:
                 raise EvaluationBudgetUnavailable(
@@ -91,18 +113,23 @@ class AgentsFactory:
 
             # max_retries=0 alone leaves the SDK's default retry policy active.
             # Explicit None disables it; transports also disallow retries/redirects.
-            sync_client = httpx.Client(
-                transport=httpx.HTTPTransport(retries=0), follow_redirects=False
-            )
-            try:
-                async_client = httpx.AsyncClient(
-                    transport=httpx.AsyncHTTPTransport(retries=0),
-                    follow_redirects=False,
+            if qualification_clients is not None:
+                sync_client, async_client = qualification_clients(
+                    model_settings, api_key
                 )
-            except BaseException:
-                sync_client.close()
-                raise
-            evaluation_budget.register_clients(sync_client, async_client)
+            else:
+                sync_client = httpx.Client(
+                    transport=httpx.HTTPTransport(retries=0), follow_redirects=False
+                )
+                try:
+                    async_client = httpx.AsyncClient(
+                        transport=httpx.AsyncHTTPTransport(retries=0),
+                        follow_redirects=False,
+                    )
+                except BaseException:
+                    sync_client.close()
+                    raise
+                evaluation_budget.register_clients(sync_client, async_client)
             client = OpenRouter(
                 api_key=api_key,
                 retry_config=None,

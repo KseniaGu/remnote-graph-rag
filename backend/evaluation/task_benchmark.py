@@ -424,7 +424,7 @@ def run_task_benchmark(
             or not isinstance(guard, EvaluationGuard)
             or not guard.active
             or guard.max_web_attempts != 0
-            or guard.attempts != 0
+            or guard.total_attempts != 0
         ):
             raise EvaluationBudgetUnavailable(
                 "generated tasks require a fresh active zero-search evaluation guard and a delivery adapter"
@@ -503,7 +503,7 @@ def run_task_benchmark(
                     break
                 run.in_flight = submission
                 save()
-                attempts_before = guard.attempts if guard is not None else 0
+                attempts_before = guard.total_attempts if guard is not None else 0
                 try:
                     observation = (
                         execute(suite, turn, submission)
@@ -532,7 +532,7 @@ def run_task_benchmark(
                 if guard is not None and (
                     observation.population != population
                     or observation.runtime.usage.provider_attempts
-                    != guard.attempts - attempts_before
+                    != guard.total_attempts - attempts_before
                     or observation.delivery_capture != "captured"
                 ):
                     raise EvaluationBudgetUnavailable(

@@ -136,6 +136,11 @@ class _WorkflowObservation:
             raise EvaluationBudgetUnavailable(
                 "application input differs from the selected benchmark submit"
             )
+        authorize_submit = getattr(
+            current_evaluation_budget(), "authorize_submit", None
+        )
+        if authorize_submit is not None:
+            authorize_submit(self.submit, turn_context)
         self.context = turn_context
         self.thread_id = thread_id
         self.started = monotonic()
@@ -395,10 +400,45 @@ def run_reflex_task_benchmark(
         == FIXED_ROUTE_EVIDENCE_POLICY
     )
 
-    expected_policy = (setup.baseline_controls or {}).get("transfer_policy_sha256")
+    qualification_policy = getattr(guard, "policy_sha256", None)
+    panel = getattr(guard, "panel_grant_sha256", None)
+    if panel:
+        if (
+            setup.synthetic_application
+            or not fixed_route
+            or setup.baseline_controls.get("panel_grant_sha256") != panel
+            or setup.comparison_fixture != (guard.transport is not None)
+        ):
+            raise EvaluationBudgetUnavailable(
+                "mixed application capture requires the exact panel grant and lane controls"
+            )
+    elif qualification_policy is not None and (
+        not setup.synthetic_application or baseline_capture
+    ):
+        raise EvaluationBudgetUnavailable(
+            "joint Groq qualification requires an offline application fixture"
+        )
+    if qualification_policy is not None and not panel:
+        # Use the existing pinned-route response observer for the OpenRouter lane.
+        pinned = content_sha256(
+            ["openrouter", guard.quota["model"], guard.fixed_provider, None]
+        )
+        approved_serving = {
+            role: {"configured_sha256": pinned}
+            for role in (
+                "analyst",
+                "mentor",
+                "researcher_with_tools",
+                "researcher_structured",
+            )
+        }
+        fixed_route = True
+    expected_policy = qualification_policy or (setup.baseline_controls or {}).get(
+        "transfer_policy_sha256"
+    )
     if expected_policy != (
         transfer_policy.sha256 if transfer_policy is not None else None
-    ) or (transfer_policy is not None and not fixed_route):
+    ) or (transfer_policy is not None and not (fixed_route or qualification_policy)):
         raise EvaluationBudgetUnavailable("prepared evaluation transfer policy differs")
 
     async def submit(expected: Submission) -> Observation:
@@ -462,7 +502,9 @@ def run_reflex_task_benchmark(
         observer = _WorkflowObservation(expected, private_review)
         services = _SubmitServices(wrapper, limits, memory, document_lookup, observer)
         serving = {}
-        wire_attempts = [] if baseline_capture else None
+        wire_attempts = (
+            [] if baseline_capture or qualification_policy is not None else None
+        )
         with (
             without_automatic_tracing(),
             capture_retrieval_review(
@@ -483,8 +525,13 @@ def run_reflex_task_benchmark(
             )
         if isinstance(
             observer.error, (EvaluationBudgetExceeded, EvaluationBudgetUnavailable)
-        ) and not isinstance(observer.error, ProviderServingMismatch):
+        ) and (
+            qualification_policy is not None
+            or not isinstance(observer.error, ProviderServingMismatch)
+        ):
             raise observer.error
+        if qualification_policy is not None and (panel or observer.error is None):
+            guard.verify_active()
         if len(observations) != 1 or observations[0].get("outcome") is None:
             raise EvaluationBudgetUnavailable(
                 "application terminal observation is unavailable"
@@ -494,15 +541,36 @@ def run_reflex_task_benchmark(
             wrapper, retrieval_settings, wire, serving, measurement
         )
         if baseline_capture:
+            nvidia_hashes, paid = (
+                guard.panel_turn_attempts(expected) if panel else ([], [])
+            )
+            free_count = len(nvidia_hashes) if panel else record.usage.provider_attempts
             attempts = serving_attempt_rows(
                 wire_attempts,
                 serving,
-                record.usage.provider_attempts,
+                free_count,
                 approved_serving=approved_serving,
                 fixed_route=fixed_route,
             )
+            if panel:
+                for row, request, request_hash in zip(
+                    attempts, wire_attempts, nvidia_hashes, strict=False
+                ):
+                    response_id = request.get("response_id")
+                    row.update(
+                        lane="openrouter",
+                        body_sha256=request_hash,
+                        response_id_sha256=content_sha256(response_id)
+                        if response_id
+                        else None,
+                    )
+                attempts.extend(row["serving"] | {"lane": "groq"} for row in paid)
+                record.provenance["groq_paid_receipts"] = paid
             record.provenance["serving_attempts"] = attempts
-            if len(wire_attempts) != record.usage.provider_attempts:
+            if (
+                len(wire_attempts) != free_count
+                or len(attempts) != record.usage.provider_attempts
+            ):
                 record.failures.append(
                     FailureObservation(
                         code="provider_accounting_mismatch", node="workflow"
@@ -510,6 +578,14 @@ def run_reflex_task_benchmark(
                 )
             if any(
                 attempt.get("availability") == "serving_contradiction"
+                or (
+                    panel
+                    and attempt["http_status"] == 200
+                    and (
+                        attempt.get("response_id_sha256") is None
+                        or attempt.get("observed_sha256") is None
+                    )
+                )
                 or attempt["configured_sha256"] is None
                 or attempt["configured_sha256"]
                 != approved_serving.get(attempt["role"], {}).get("configured_sha256")
