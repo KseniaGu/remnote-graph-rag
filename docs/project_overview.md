@@ -134,6 +134,11 @@ vector-context mode, which retains canonical identities and stored evidence
 when the retriever provides them. The prepared-retrieval benchmark uses its
 independent tuple projection.
 
+The WP4 final-panel configuration opts into source-linked focus after graph
+selection. It uses sourced relations to retain named topic branches and keeps
+synthetic links within those branches. Ambiguous focus or unresolved comparisons
+keep the existing selection. The application default leaves this option disabled.
+
 The optimized pipelines share low-level store access through
 `RetrievalStoreAccess`, which centralizes vector-store fallback, graph relation
 fallback, docstore lookup, and retrieval health events.
@@ -163,34 +168,40 @@ fast paths when context already implies the next step, and falls back to one
 structured-output LLM call for initial routing and broad request-scope
 classification. Clearly unrelated requests terminate at the existing end path;
 AI/ML-adjacent mathematics, statistics, data, programming, and systems requests
-remain in scope. Unknown technical-looking names and acronyms are classified as
-ambiguous and continue to retrieval rather than being rejected. Routing prompt `v6`
+remain in scope. When a validated route marks a request ambiguous and proposes
+local or web lookup, the turn ends with a question about the intended technical
+context. This includes a Visualizer route that would need to fetch graph evidence.
+Routing prompt `v6`
 explicitly prioritizes continuing an active Mentor quiz for an answer, hint, or
 explanation while allowing the latest request to override stale tutoring context.
 This prompt contract does not guarantee a model follows it.
 
-For knowledge searches, Retriever `v7` requires an explicit `topic_policy`:
-`named` uses one to three nonempty topic alias groups, while `broad` uses no
-alias groups and is permitted only after validated in-scope routing. Missing or
-invalid policy is rejected before tool dispatch rather than treated as a local
-miss. After either Analyst retrieval mode formats evidence, a deterministic
-exact-token check requires at least one alias from every named group. Query and
-result headers are excluded, while source text, source paths, and relations count
-as evidence. Valid topic mismatches still route to Researcher through the existing
-`retriever_empty` transition. Researcher `v6` receives the recent conversation and
-older summary so contextual follow-ups retain their technical domain; its latest
-request remains authoritative. This does not guarantee model compliance. Explicit
-broad mode is a structural safeguard, not a guarantee of semantic relevance.
+Retriever accepts one validated local tool call. For knowledge searches,
+Retriever v7 requires an explicit topic policy. Named searches use one to
+three nonempty alias groups with up to three aliases each. Broad searches use
+no alias groups and require validated in-scope routing. The named-topic check
+uses source text, paths and relations and excludes query and result headers.
 
-The workflow state includes messages, retrieved context and its admitted evidence,
-a compact older-session
-summary, visual artifacts, routing state, `request_scope`, `retrieval_status`,
-and retrieval failure flags. Retrieval status distinguishes `not_run`,
-`adequate`, `no_results`, `below_threshold`, and `topic_mismatch`. The wrapper
-initializes these turn-scoped fields for every submitted message. Researcher
-`no_relevant_info` or blank findings set `sources_exhausted` and terminate before
-Analyst. Final fallback selection reads state directly, prioritizing out-of-scope,
-all-sources-exhausted, visualization, and no-results outcomes.
+Turn-scoped retrieval status distinguishes missing calls, invalid selections
+and unusable tool output from completed lookups. A completed text miss can
+route to Researcher when the latest user message permits web access. Explicit
+local-only instructions gate both model-directed Researcher routes and
+post-lookup fallback. Conditional local preferences leave permitted fallback
+available. An in-scope, local-only turn directed to Researcher gets one local
+lookup. After a completed local-only miss, the learner reports
+that adequate local evidence was unavailable. Researcher v6 still receives
+the recent conversation and older summary for permitted research.
+
+An explicit visualization request requires the graph tool if the turn reaches
+Retriever. A failed graph lookup or a valid structured result with no graph
+delivers a map limitation and a next step. Visualizer delivers a structured
+artifact when present. A failed Retriever selection or execution carries its
+bounded status through completion and is counted as a service failure even
+when its notice is delivered. A completed evidence gap retains the excluded
+outcome. The Reflex wrapper resets retrieval flags for each submit and uses
+the same fallback text for invoke and both streaming paths.
+Researcher findings that are blank or marked no relevant information still
+set sources exhausted and terminate before Analyst.
 
 ## Frontend And Session Experience
 
@@ -326,6 +337,12 @@ Current prompt selections:
 | Mentor | `v4` | `v4` |
 | LLM postprocess quality/graph | `v1` | `v1` |
 | Concept resolution | `v1` | `v1` |
+
+Analyst `v7` and `v8` remain in the prompt registry for reproducibility. The
+guarded application comparison of `v6` and `v7` was inconclusive for both
+latency adoption decisions. The fixed-input `v8` candidate missed a technical
+accuracy safeguard. The owner also preferred the educational depth of `v6`
+during manual use.
 
 Search behavior is configured in `backend/configs/search.py`. The Analyst
 defaults to `legacy_vector_context`, while the Visualizer defaults to

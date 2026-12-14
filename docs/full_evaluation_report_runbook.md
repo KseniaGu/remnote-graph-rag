@@ -12,6 +12,11 @@ defaults, and live and judge quota requirements. The
 
 ## Offline fixtures
 
+The joint Groq qualification can be replayed in a credential-free checkout with
+`python scripts/check_offline.py tests/test_groq_application_qualification.py`.
+It runs the actual Reflex submit with disposable ledgers and synthetic provider
+responses. [WP4 mixed-provider evaluation](runtime_evaluation.md#wp4-mixed-provider-evaluation)
+
 Create a synthetic trace and scenario using the checked-in test fixtures.
 
 ```bash
@@ -79,7 +84,11 @@ turns and four episodes. Compare the saved population and planned/scored counts
 before interpreting any verdict. The dedicated tests inject faults separately
 and replay the partial checkpoint and synthetic request ledger. Learner fallback
 checks preserve separate observations for verified zero results and reviewed
-inadequate results after a successful lookup. Newly required web evidence is
+inadequate results after a successful lookup. For application-backed task
+scoring, use the captured terminal reason to identify retrieval failure
+notices. The scorer records returned text and completed transport and fails
+the task delivery check for the technical failure. A verified evidence-gap
+notice uses the existing rubric. Newly required web evidence is
 checked against the captured result of the qualified Researcher call and the
 delivered response. A registered reread verifies persisted observation and
 summary digests as well as deterministic summary regeneration. The browser
@@ -563,6 +572,23 @@ byte digests. An explicit one-arm report emits both digests.
 | Generated runtime | `prompts`, `serving_identity`, `routing_policy` | Match contract, case set, environment, effective settings, fixture tools, branch policy, evidence semantics and selected storage. This V1 declaration requires configured and observed serving identities for fixed routes with fallbacks disabled. `openrouter/free` is eligible for routing-policy comparisons only and needs observed routing. |
 | Prepared retrieval | `embedder_identity` | Match contract, case set, environment, effective retrieval and reranker settings, corpus and index generation procedure. Verify query/index compatibility for each arm. A changed snapshot needs reviewed label correspondence. |
 | Saved judge | `judge_model`, `judge_settings`, or app `prompts` | Match app controls, rubric for the reported dimension, judge settings and identity unless treated, and reviewed human labels. Judge treatments require identical saved source executions. App treatment judgments bind to their own execution, final delivery and admitted evidence. |
+
+The WP4 answer-depth packet uses `wp4-analyst-answer-depth-plan-v1` in the
+guarded application collector. Each trial plan binds a unique `trial_id`,
+the selected Analyst version, and the same V1 `prompts` declaration without
+`arms`. Both versions use legacy Analyst retrieval and optimized Visualizer.
+The execution-plan byte digest binds the one-use grant. The common V1
+comparison digest binds the execution receipt and registered manifest.
+Each answer-depth plan declares `PYTHONHASHSEED=0` in its worker
+environment. The finalizer checks that environment before the initial quota
+request. The supervisor binds the worker environment to the approved plan
+and the collector verifies the interpreter applied the seed at startup,
+recording both values in the execution receipt.
+After each matched pair registers, attach that pair's ordered artifact
+bindings to a copy of the declaration and run the existing saved comparison.
+The predeclared readout also checks actual admitted evidence and upstream
+route on the primary pair before evaluating the two application clocks.
+Both formal adoption decisions remained inconclusive. Analyst v6 stayed active.
 
 For retrieval, the private `--comparison-setup` JSON supplies `plan_sha256`,
 `environment`, `corpus`, `index_generation`, `index_manifest` and

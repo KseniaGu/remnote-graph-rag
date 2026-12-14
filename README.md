@@ -29,7 +29,7 @@ flowchart LR
     G --> D
 ```
 
-Preparation runs ahead of serving; application startup loads prepared storage. Analyst retrieval defaults to `legacy_vector_context`; Visualizer retrieval uses `optimized`. The default stores combine local files, Redis, Pinecone, and MongoDB. See the [architecture and configuration](docs/project_overview.md) for decisions, active prompts, optional backends, and limitations. Knowledge searches use explicit named-topic or in-scope broad policies; broad mode does not guarantee that every retrieved result is relevant.
+Preparation runs ahead of serving; application startup loads prepared storage. Analyst retrieval defaults to `legacy_vector_context`; Visualizer retrieval uses `optimized`. The default stores combine local files, Redis, Pinecone, and MongoDB. See the [architecture and configuration](docs/project_overview.md) for decisions, active prompts, optional backends, and limitations. Knowledge searches use explicit named-topic or in-scope broad policies; broad mode does not guarantee that every retrieved result is relevant. The assistant asks for clarification when the router marks a request ambiguous and proposes an automatic lookup.
 
 
 <details>
@@ -81,6 +81,8 @@ The [evaluation overview](reports/evaluation/README.md) and [detailed system rep
 
 The [separate optimization experiment](reports/evaluation/experiments/README.md) compares retrieval variants and does not supply system-evaluation scores.
 
+WP4 qualified direct Groq controller calls in an opt-in evaluation path. The mixed-provider panel improved matched median response time but missed the useful-delivery and answer-tail safeguards. The default pipeline remains OpenRouter with Analyst v6. [Runtime evaluation](docs/runtime_evaluation.md#wp4-mixed-provider-evaluation)
+
 Run a suite with `python scripts/evaluate.py {retrieval,offline,live,judge,tasks}`.
 The full WP3D learner baseline has a separate guarded launcher at
 `python -m scripts.run_wp3d_baseline`. Its offline preview constructs no
@@ -106,6 +108,12 @@ provider calls. Learner fallback checks distinguish verified empty results from
 reviewed inadequate evidence. Use `python scripts/evaluate.py tasks --read-run RUN_DIR`
 to verify and rebuild a saved learner-task report.
 [Learner task review](backend/evaluation/cases/tasks/tasks_review.md)
+
+Explicit local-only instructions keep the current turn on the local path.
+Conditional source preferences allow web fallback after a completed local
+miss. A failed local lookup can deliver a technical notice while counting as
+a service failure and failing the learner task delivery check.
+[Runtime routing and delivery](docs/runtime_evaluation.md#runtime-routing-and-knowledge-search-boundaries)
 
 Generated application runs save their selected task suite. The default generated
 suite uses the delivered Mamba map to select the architectural follow-up.

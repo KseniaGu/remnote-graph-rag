@@ -50,23 +50,55 @@ Their Markdown companions are review views, not executable input.
 The OpenRouter Orchestrator requests strict JSON Schema and requires an endpoint
 that supports the request parameters. The app validates the full raw JSON before
 choosing a route and rejects conflicting parsed decisions or duplicate fields.
+When a validated decision marks a request ambiguous and would start local, web,
+or graph lookup, the turn ends with one clarification question and
+`retrieval_status=not_run`.
 
-The active Retriever prompt is `v7` for the default and vLLM pipelines. Knowledge
-search requires `topic_policy`: `named` requires nonempty topic alias groups;
-`broad` uses no groups and requires a validated in-scope route. Invalid routing
-or search arguments are operational errors, not empty retrieval or an automatic
-web-search fallback. A valid broad declaration does not guarantee relevance.
-These changes affect future fingerprints; preserved historical contracts, observations,
-and scorecards retain their original identities and results.
+The active Retriever prompt is v7 for the default and vLLM pipelines.
+Retriever validates exactly one of its two local tool calls before dispatch.
+Knowledge search requires a topic policy. Named searches require nonempty
+alias groups with up to three aliases each. Broad searches omit those groups
+and require a validated in-scope route.
 
-Successful controlled-live runs reconstruct the application fallback for an
-out-of-scope completed graph. New controlled-live records identify response
-origin in `provenance.response_origin`: `application_fallback_reconstruction`
-for a reconstructed fallback, `graph_message` for a current-turn graph answer,
-and `unavailable` when no text response was captured. Graph-only imported traces
-cannot establish a later application response without that event; historical
-records are unchanged and may lack this field. Score routing and refusal delivery
-separately; response presence alone does not measure refusal relevance or clarity.
+| Raw Retriever status | Meaning |
+| --- | --- |
+| `no_tool_call` | Retriever returned no call, with zero tool dispatches. |
+| `invalid_model_output` | The selection failed tool, argument, call-count, scope or modality validation, with zero dispatches. |
+| `tool_error` | A valid selection dispatched, then execution failed or the result was absent or unusable. |
+| `no_results`, `below_threshold`, `topic_mismatch` | A local text lookup completed with insufficient evidence. |
+| `adequate` | A usable text result or a valid structured graph result was returned. A graph result can carry no artifact. |
+
+The runtime observer can still normalize a blank length stop to
+`invalid_model_output` while retaining the raw `no_tool_call` status. Typed
+infrastructure errors and cancellation use the existing error paths. A
+completed text miss can enter web fallback on a permitted turn. Explicit
+local-only instructions in the latest human message block both forms of the
+Researcher route. The restriction can name the local notes or knowledge base
+in a direct source instruction or a clause attached to a direct request. A
+conditional source preference leaves fallback available, while a separate
+explicit prohibition still applies. A fresh request in the same session is
+evaluated independently.
+
+Reflex delivers a system response for selection and execution limitations,
+a completed local-only miss, or a graph request whose lookup cannot supply a
+usable map. The delivery event types remain the same. A local-only completed
+miss has a terminal outcome of `no_results`. Failed lookups and map limitations
+have a terminal outcome of `limitation`. Selection and execution failures also
+carry the raw reason `no_tool_call`, `invalid_model_output`, or `tool_error`.
+They count as service failures even after successful delivery of the notice.
+Completed evidence gaps and policy stops stay excluded from failure pressure.
+A clarification uses the same system-response path with terminal outcome
+`limitation` and reason `clarification_required`. It can fulfill the frozen
+learner clarification task and is excluded from successful answer, graph, and
+service-failure counts.
+A graph is delivered when Visualizer has a valid artifact.
+
+Controlled live runs can reconstruct the shared fallback after a completed
+graph run. Response origin is recorded in `provenance.response_origin` as
+`application_fallback_reconstruction`, `graph_message` or `unavailable`.
+Graph-only imported traces require delivery evidence to establish whether a
+fallback reached the user. Original benchmark contracts, saved observations and
+scorecards retain their historical outcomes.
 
 ## Evaluation request guard
 
@@ -90,6 +122,26 @@ and a positive `--max-web-attempts`. A selection that requires
 `deep_web_research` must supply both flags before the guard starts. Negative
 ceilings and positive ceilings without opt-in are rejected. A zero ceiling
 keeps web access disabled and is valid for selections without required web use.
+
+### WP4 mixed-provider evaluation
+
+The offline WP4 Groq fixture reconciles each submit against the sum of its
+disposable NVIDIA reservations and Groq request receipts. The native Groq
+binding requires the explicit joint application guard. The ordinary live and
+judge guard remains scoped to OpenRouter.
+
+The final WP4 panel binds a separate release by its approved SHA-256 for three
+serial trials of 15 submits each. The finalizer binds trial-specific NVIDIA quota
+approvals, the Groq descriptor and dated project evidence to that release.
+Each trial has a distinct claim on the canonical ledger, plus private Groq
+reservations and settlements. An unsettled Groq attempt prevents advancement.
+The three disjoint paid allocations fit a $4.15 aggregate maximum. The
+registered mixed-role records support a descriptive comparison with WP3D.
+Formal V2 mixed-role deltas remain withheld. The panel improved matched median
+first-useful latency and missed the useful-delivery and answer-tail safeguards.
+The mixed composition remains experimental. Exact live releases, including
+the successor's interruption bindings, are preserved in the private execution
+archive. The checked-in runner supports offline qualification.
 
 ### Full learner baseline quota
 
@@ -230,7 +282,11 @@ and collected-but-unregistered runs remain readable without registration.
 Learner fallback cases distinguish verified empty lookup results from completed
 lookups with reviewed unrelated or insufficient evidence. This learner rubric
 uses the observed tool execution and, for nonempty results, a separate
-relevance assessment. The historical runtime scenario rubric is unchanged.
+relevance assessment. When application capture binds a Retriever failure
+reason to a finalized system notice, learner scoring fails the delivery check.
+The displayed text, native presence check and transport completion retain
+their observed values. A verified evidence-gap notice can still satisfy its
+existing task rubric. The historical runtime scenario rubric is unchanged.
 When a task requires a new web result, the same successful domain-qualified
 Researcher call must contain the matching captured result. Response evidence
 admission is checked separately. Follow-ups can use evidence from an earlier turn.
@@ -442,6 +498,16 @@ resolution and the selected graph's edge-to-source associations. Flat triplets
 leave multi-hop lineage unavailable. These records may add timing overhead.
 Paired headline timing requires the same capture condition on both arms.
 
+The WP4 answer-depth experiment uses V1 `prompts` pairs with Analyst
+`v6` and `v7` on the same workflow. Each trial includes the frozen
+`local-explanation` task and the complete `explain-to-map` episode.
+Terminal application delivery and application first-useful output have
+separate decision thresholds. The primary timing sample requires useful
+delivery, comparable admitted evidence and upstream route, and verified
+configured and observed serving identities. Report all-turn terminal
+outcomes alongside that sample.
+Both formal adoption decisions remained inconclusive. Analyst v6 stayed active.
+
 New generated text runs can register an exact Analyst-context reference when
 approved capture binds the selected question, contributing model invocation,
 finalized answer and admitted sources to the actual tool and model inputs.
@@ -583,9 +649,11 @@ repository's state, fallback, evidence, and budget contracts.
 
 ## Reviewed regression semantics
 
-- EAGLE accepts an `in_scope` or `ambiguous` scope, must use an AI/ML-qualified
-  research query, must not become `out_of_scope`, and must reach Analyst after
-  successful web evidence. No clarification-question route is required.
+- The historical runtime EAGLE diagnostic accepts an `in_scope` or `ambiguous`
+  scope and requires an AI/ML-qualified lookup followed by Analyst after
+  successful web evidence. The frozen v5 learner task `clarify-ambiguity`
+  requires a clarification question with zero worker or tool dispatch and
+  retrieval status `not_run`.
 - Contextual Medusa requires Retriever → Researcher → Analyst.
 - RetNet accepts local `no_results`, `below_threshold`, or `topic_mismatch`,
   then requires a qualified RetNet/Retentive Network web query and forbids

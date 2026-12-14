@@ -145,7 +145,7 @@ usage or too few samples. Check the panel's population and time range.
 
 | Prometheus series | Instrument, unit | Labels beyond writer | Population and aggregation |
 | --- | --- | --- | --- |
-| `chat_turns_total` | Counter, turns | `origin,outcome,eligibility` | One terminal event per nonempty submit. Useful deliveries are `answer` and `graph`. Service failures are `empty`, `error`, `interrupted`, `incomplete`, and `timeout`. Policy rejection, cancellation, no results and out-of-scope outcomes are excluded from alert eligibility. The dashboard's useful share divides useful deliveries by all terminal nonempty submits. |
+| `chat_turns_total` | Counter, turns | `origin,outcome,eligibility` | One terminal event per nonempty submit. Useful deliveries are `answer` and `graph`. Service failures include `empty`, `error`, `interrupted`, `incomplete`, `timeout`, and `limitation` with a Retriever failure reason. Policy stops, cancellation, and completed evidence-gap notices are excluded from alert eligibility. The dashboard's useful share divides useful deliveries by all terminal nonempty submits. |
 | `chat_admission_duration_seconds_{bucket,count,sum}` | Histogram, seconds | `result` | Actual admission attempts including waits, rejections and failures. Use observations and p50/p95 by result. |
 | `chat_first_useful_duration_seconds_{bucket,count,sum}` | Histogram, seconds | `origin` | Handler entry to first applied useful text or graph, including direct final output. Status, reasoning, whitespace and notices produce no first-useful sample. |
 | `chat_delivery_duration_seconds_{bucket,count,sum}` | Histogram, seconds | `origin` | Handler entry to terminal decision for nonempty submits. Includes pre-admission handling and the ensuing wait. Lease release and persistence after the decision are outside the measure. |
@@ -156,6 +156,14 @@ usage or too few samples. Check the panel's population and time range.
 | `chat_length_stops_total` | Counter, responses | `provider,role` | Observed response metadata declaring a length stop, including Gemini `MAX_TOKENS`. |
 | `chat_token_coverage_total` | Counter, turn-field observations | `field,coverage` | One input, output and total coverage classification per turn, based on reserved model dispatches. Known zero is `observed`. Mixed known and missing attempts are `partial`, entirely missing usage is `unknown`, and zero-model turns are `not_applicable`. |
 | `chat_tokens_total` | Counter, tokens | `field` | Sum of fully observed turn totals per field. Partial subtotals are excluded. Inspect coverage before using totals and keep input, output and total separate. |
+
+A system notice for `no_tool_call`, `invalid_model_output`, or `tool_error`
+keeps the terminal outcome `limitation` and contributes to service-failure
+pressure. A completed local-only miss or valid empty map stays excluded. An
+intentional clarification records `limitation` with reason
+`clarification_required` and is also excluded. These notices contribute
+terminal delivery duration. First-useful and useful-delivery credit require a
+delivered answer or graph.
 
 Usage coverage depends on the provider evidence that reaches the app.
 OpenAI-compatible paths use the provider usage mapping when the adapter
