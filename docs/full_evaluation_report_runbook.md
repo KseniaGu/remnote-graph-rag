@@ -75,16 +75,35 @@ runs. For a new comparison or qualitative review, use the
 [V2 declaration](#finish-a-v2-declaration-after-registration) or
 [private worksheet](#use-the-private-semantic-worksheet) with the new evidence.
 
-### Promote a reviewed edition
+### Publish a reviewed edition
 
 Keep generated HTML private during review. Check the evidence projection,
-comparison scope, offline browser rendering and SHA-256. After separate
-publication approval, copy the reviewed HTML byte for byte to
-[`reports/evaluation/evaluation-report.html`](../reports/evaluation/evaluation-report.html)
-and verify the destination digest against the reviewed file. Keep selections,
-raw evidence and review records private. Routine regeneration uses a fresh
-private output path and leaves the archived editions and frozen `latest.*`
-compatibility files intact.
+comparison scope, offline browser rendering and SHA-256. After approval, copy
+the reviewed HTML byte for byte to the [canonical dashboard](../reports/evaluation/evaluation-report.html)
+and update the [approved checksum](../reports/evaluation/evaluation-report.sha256)
+in the same change. The checksum file holds one lowercase SHA-256 digest. Keep
+selections, raw evidence and review records private. Routine regeneration uses a
+fresh private output path and leaves the archived editions and frozen
+`latest.*` compatibility files intact.
+
+The [Publish Evaluation Dashboard workflow](../.github/workflows/publish-evaluation-dashboard.yml)
+copies the canonical HTML to `index.html`, verifies its digest, and uploads that
+single file to GitHub Pages. Publication uses the approved bytes without a
+regeneration step.
+
+1. In **Settings → Pages → Build and deployment**, select **GitHub Actions** as
+   the source. Set the `github-pages` environment's deployment branches to
+   allow only `main`. [GitHub Pages setup](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site)
+2. Put the reviewed files on `main` through the repository's normal review
+   process. Coordinate that change with the separate Cloud Run workflow,
+   which already runs on pushes to `main`.
+3. In **Actions → Publish Evaluation Dashboard → Run workflow**, select `main`
+   and dispatch. Approve the `github-pages` deployment if environment
+   reviewers are configured. [Manual workflow runs](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)
+4. Confirm the deployment URL, download the served HTML and compare its SHA-256
+   with the approved checksum. Open the hosted dashboard to check navigation.
+   The expected URL is `https://kseniagu.github.io/remnote-graph-rag/`.
+   Once it is verified, update the README publication status and URL if needed.
 
 ## Offline fixtures
 

@@ -8,9 +8,9 @@
 
 A learning and technical interview practice app for developers working with a personal [RemNote](https://www.remnote.com) knowledge base. It turns exported notes into searchable evidence and a concept graph, then supports explanations, web research, guided practice, and interactive graph exploration through chat.
 
-## [Try the live demo ↗](https://remnote-graph-rag-frontend-et6s3zquja-ew.a.run.app/)
+## [Live Demo](https://remnote-graph-rag-frontend-et6s3zquja-ew.a.run.app/) · [Evaluation Dashboard](https://kseniagu.github.io/remnote-graph-rag/)
 
-Start with a sample prompt, then explore a concept map and inspect its sources.
+Try a sample prompt in the live app or explore the evaluation evidence. GitHub Pages publication is pending. The [standalone HTML](reports/evaluation/evaluation-report.html) is available to download and open offline.
 
 ![Chat welcome screen](app/assets/welcome_screen.png)
 
@@ -77,64 +77,17 @@ For detailed setup instructions, service configuration, and available testing op
 
 ## Evaluation results
 
-Open the [standalone evaluation dashboard](reports/evaluation/evaluation-report.html) in a browser to explore saved application trials, case timelines, and component studies offline. The [evaluation overview](reports/evaluation/README.md) links to the [dated reports](reports/evaluation/index.md) and the [dashboard regeneration workflow](docs/full_evaluation_report_runbook.md#regenerate-the-evaluation-dashboard).
+Versioned retrieval benchmarks and learner episodes measure evidence quality,
+agent behavior and delivery. Registered runs retain configuration and coverage
+for offline comparison. The evaluation work led to stricter routing, source
+permissions and evidence accounting after clipping. It also showed why higher
+retrieval recall or a faster median can be insufficient for promotion.
 
-The August and October 2026 reports describe their recorded versions. August recorded 6 / 12 imported-trace passes and 10 / 15 live passes. October recorded 10 / 12 completed live passes, two failures, and three interrupted executions out of 15 planned. These are deterministic contract results, not answer-quality scores. October judge quality is unavailable after one HTTP 429; three other eligible assessments were unstarted.
-
-The [separate optimization experiment](reports/evaluation/experiments/README.md) compares retrieval variants and does not supply system-evaluation scores.
-
-WP4 qualified direct Groq controller calls in an opt-in evaluation path. The mixed-provider panel improved matched median response time but missed the useful-delivery and answer-tail safeguards. The default pipeline remains OpenRouter with Analyst v6. [Runtime evaluation](docs/runtime_evaluation.md#wp4-mixed-provider-evaluation)
-
-Run a suite with `python scripts/evaluate.py {retrieval,offline,live,judge,tasks}`.
-The full WP3D learner baseline has a separate guarded launcher at
-`python -m scripts.run_wp3d_baseline`. Its offline preview constructs no
-requests. Collection requires a reviewed v5 benchmark, exact owner grant,
-fresh key-scoped free-request evidence and a verified fixed serving route.
-A separate, opt-in metadata helper can populate the approved quota slots.
-An independently approved same-day trial plan and each one-use grant can bind
-a daily ceiling of 360 while keeping 120 reservations per run. Historical
-unmarked approvals retain both ceilings at 120.
-The guarded adapter verifies the outgoing fixed route, stops on a positive
-serving contradiction or explicit HTTP/SSE 429, and retains provider reservations.
-Hosted deployment metadata is optional for the WP3D fixed-route evidence policy.
-A reviewed private transfer-policy digest binds the same exact model-input
-masking to the application baseline and subsequent WP4 comparisons.
-Retrospective semantic assessment uses saved application artifacts and
-`python -m backend.evaluation.semantic_pilot`. The command supports local
-fixture replay and a separately approved hosted pilot for the ten pinned
-Trial 2 selections. The hosted pilot uses its own private resumable ledger.
-[Full baseline and replay](docs/full_evaluation_report_runbook.md#full-wp3d-learner-baseline) ·
-[Offline candidate preparation and pairing](docs/full_evaluation_report_runbook.md#prepare-an-analyst-retrieval-candidate-offline)
-The `tasks` command runs the 12-task, 20-submit scripted learner suite without
-provider calls. Learner fallback checks distinguish verified empty results from
-reviewed inadequate evidence. Use `python scripts/evaluate.py tasks --read-run RUN_DIR`
-to verify and rebuild a saved learner-task report.
-[Learner task review](backend/evaluation/cases/tasks/tasks_review.md)
-
-Explicit local-only instructions keep the current turn on the local path.
-Conditional source preferences allow web fallback after a completed local
-miss. A failed local lookup can deliver a technical notice while counting as
-a service failure and failing the learner task delivery check.
-[Runtime routing and delivery](docs/runtime_evaluation.md#runtime-routing-and-knowledge-search-boundaries)
-
-Generated application runs save their selected task suite. The default generated
-suite uses the delivered Mamba map to select the architectural follow-up.
-Dedicated evaluations capture private retrieval diagnostics by default for
-approved review turns. Declared saved judgments can use verified Analyst inputs
-within an approved context budget.
-[Generated runs and private review](docs/full_evaluation_report_runbook.md#review-one-case-privately)
-
-For saved retrieval, runtime, and judge comparisons, use
-`python scripts/build_evaluation_report.py RUN_A [RUN_B] --output-dir REPORT_DIR`
-after collection writes the manifests. That command accepts run directories or
-exact manifest paths. Prepared retrieval uses the selected storage manifest to verify
-reviewed relevance labels. Use `--declaration DECLARATION.json` to evaluate an
-explicit, verified treatment in a prepared retrieval, runtime, or judge pair.
-The V2 declaration can reuse a registered full baseline for a predeclared
-candidate subset with matched controls.
-[Offline fixture and archive recipes](docs/full_evaluation_report_runbook.md)
-
-Controlled live evaluations use a fresh output directory and keep a private checkpoint of completed observations if a batch stops. Cases requiring web research need `--allow-tavily` and a positive `--max-web-attempts`. [Runtime evaluation guide](docs/runtime_evaluation.md#commands)
+Explore the [standalone dashboard](reports/evaluation/evaluation-report.html)
+for component studies, application comparisons and case timelines. The
+[evaluation overview](reports/evaluation/README.md) summarizes the decisions and
+their evidence. The [runbook](docs/full_evaluation_report_runbook.md) covers
+replaying, comparing and regenerating results.
 
 | Documentation | Purpose |
 | --- | --- |
