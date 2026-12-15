@@ -8,7 +8,7 @@
 
 A learning and technical interview practice app for developers working with a personal [RemNote](https://www.remnote.com) knowledge base. It turns exported notes into searchable evidence and a concept graph, then supports explanations, web research, guided practice, and interactive graph exploration through chat.
 
-## [Live Demo](https://remnote-graph-rag-frontend-et6s3zquja-ew.a.run.app/) · [Evaluation Dashboard](reports/evaluation/README.md)
+## [Live Demo](https://remnote-graph-rag-frontend-et6s3zquja-ew.a.run.app/) · [Evaluation Dashboard](https://kseniagu.github.io/remnote-graph-rag/)
 
 Start with a sample prompt, then explore a concept map and inspect its sources.
 
@@ -77,15 +77,17 @@ tasks, and registered runs to measure grounding, agent behavior, answer quality,
 and delivery. Its controlled comparisons show where better retrieval coverage or
 a faster first useful response came with quality or reliability trade-offs.
 
-GitHub Pages publication is pending. Download the
-[standalone dashboard](reports/evaluation/evaluation-report.html) to explore the
-results offline, or start with the [evaluation overview](reports/evaluation/README.md)
-and [historical reports](reports/evaluation/index.md).
+Browse the [application comparison](https://kseniagu.github.io/remnote-graph-rag/#assessment)
+in the hosted dashboard, or download the
+[standalone HTML](reports/evaluation/evaluation-report.html) to explore it offline.
+See the [evaluation overview](reports/evaluation/README.md) for methodology and
+the [historical reports](reports/evaluation/index.md) for earlier results.
 
 The evaluation implementation, observability tooling, and application
 experiments are maintained on
 [`evaluation-observability`](https://github.com/KseniaGu/remnote-graph-rag/tree/evaluation-observability).
-The dashboard release leaves the application on `main` and the live demo unchanged.
+The dashboard describes the configurations studied on that branch. The live
+demo follows the application's own release history.
 
 | Documentation | Purpose |
 | --- | --- |

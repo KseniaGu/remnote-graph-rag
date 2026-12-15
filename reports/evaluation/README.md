@@ -1,16 +1,16 @@
 # Evaluation
 
-The interactive dashboard brings together retrieval and context experiments,
-workflow reliability checks, role and prompt comparisons, semantic evaluator
-calibration, and end-to-end application evaluations. GitHub Pages publication
-is pending. Download the [standalone HTML](evaluation-report.html) to open it
-offline.
+The [interactive evaluation dashboard](https://kseniagu.github.io/remnote-graph-rag/)
+brings together retrieval and context experiments, workflow reliability checks,
+role and prompt comparisons, semantic evaluator calibration, and end-to-end
+application evaluations. Download the [standalone HTML](evaluation-report.html)
+to open it offline.
 
 The results describe the configurations recorded in the report. The evaluation
 implementation, observability tooling, and application changes examined in the
 study are available on
 [`evaluation-observability`](https://github.com/KseniaGu/remnote-graph-rag/tree/evaluation-observability).
-Publishing the dashboard leaves the application on `main` and the live demo unchanged.
+The application on `main` and the live demo follow the application's own release history.
 
 ## Selected findings
 
@@ -19,12 +19,14 @@ Publishing the dashboard leaves the application on `main` and the live demo unch
   83.0%** and weighted precision@10 from **38.9% to 47.8%**. It took longer and
   missed the protected BERT coverage safeguard. Legacy Analyst retrieval
   remained the default on the evaluation branch.
+  [Retrieval and ranking study](https://kseniagu.github.io/remnote-graph-rag/#retrieval)
 - **Context, workflows, and graphs.** Offline checks supported retaining
   evidence accounting after clipping, tool-call validation, source-permission
   and modality safeguards, and clarification before ambiguous lookups on the
   evaluation branch. Passage-aware formatting in the experimental optimized
   retrieval path recovered a fifth positive evidence point on fixed candidates
   and preserved the negative control. Graph focus remains opt-in.
+  [Application evidence](https://kseniagu.github.io/remnote-graph-rag/#evidence)
 - **Models and prompts.** The role comparison identified faster routing and
   retrieval candidates. The Analyst v6/v7 adoption decisions were inconclusive,
   and v8 missed a technical-accuracy safeguard. The evaluation branch retained
@@ -34,6 +36,7 @@ Publishing the dashboard leaves the application on `main` and the live demo unch
   the same output type. Useful delivery fell from **39/45 to 30/45** planned
   turns and the text-answer tail worsened. The mixed-provider configuration
   remained experimental.
+  [Application comparison](https://kseniagu.github.io/remnote-graph-rag/#assessment)
 
 ## Methodology and history
 
@@ -43,7 +46,9 @@ pairs. Planned delivery counts include withheld follow-ups. First useful output
 is measured at application presentation. Browser rendering and inference-engine
 timings are unavailable for the application comparison. Semantic findings cover
 the reviewed cases, with factual accuracy and assessment provenance reported
-separately.
+separately. [Semantic evaluation](https://kseniagu.github.io/remnote-graph-rag/#semantic) ·
+[Evaluator calibration](https://kseniagu.github.io/remnote-graph-rag/#methods?topic=evaluators) ·
+[Methodology](https://kseniagu.github.io/remnote-graph-rag/#methods)
 
 - The [evaluation guide](https://github.com/KseniaGu/remnote-graph-rag/blob/evaluation-observability/docs/runtime_evaluation.md)
   and [report regeneration runbook](https://github.com/KseniaGu/remnote-graph-rag/blob/evaluation-observability/docs/full_evaluation_report_runbook.md#regenerate-the-evaluation-dashboard)
@@ -54,18 +59,11 @@ separately.
   their provenance. The [frozen October report](latest.md) and
   [earlier retrieval experiment](experiments/README.md) remain available.
 
-## Publish the dashboard
+## Publish a reviewed dashboard edition
 
-The [Pages workflow](../../.github/workflows/publish-evaluation-dashboard.yml)
-uploads only the standalone HTML, checked against the
-[approved SHA-256](evaluation-report.sha256).
-
-1. Before merging the dashboard-only change, disable **Deploy to Cloud Run**
-   in GitHub Actions and confirm no deployment run is queued or in progress.
-   Leave **Quality** and **Publish Evaluation Dashboard** enabled.
-2. In **Settings → Pages**, set the source to **GitHub Actions** and restrict
-   the `github-pages` deployment environment to `main`. After the merge, run
-   **Publish Evaluation Dashboard** manually from `main`.
-3. Download the served HTML, compare its SHA-256 with the approved digest, and
-   check navigation. After verification, link the READMEs to the hosted dashboard
-   and remove the pending-publication notices.
+For a new reviewed edition, update the standalone HTML and its
+[approved SHA-256](evaluation-report.sha256) together. Once they are on `main`,
+run [Publish Evaluation Dashboard](../../.github/workflows/publish-evaluation-dashboard.yml)
+manually from `main`. The workflow verifies the digest before uploading the
+standalone HTML. After publication, check the served HTML against the approved
+digest and verify the dashboard links.
