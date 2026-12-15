@@ -10,6 +10,82 @@ Use the repository's installed Python environment. The
 defaults, and live and judge quota requirements. The
 [published evidence](../reports/evaluation/index.md) describes historical runs.
 
+## Regenerate the evaluation dashboard
+
+Use the installed locked Python environment. Run from the root of a
+**credential-free checkout or source export containing no `.env`**. The
+builder reads saved application evidence offline. Use the absolute path to
+the original private selection so its relative references still resolve.
+
+```bash
+umask 077
+report_output=$(mktemp -d /tmp/remnote-evaluation-dashboard.XXXXXX)
+/path/to/locked-env/bin/python -B -m scripts.build_evaluation_dashboard \
+  /absolute/private/path/selection.json \
+  --output "$report_output/evaluation-report.html"
+```
+
+The output is a standalone HTML file. Open it directly in a browser. The
+builder requires a fresh output path. The optional `--review` flag is a
+compatibility alias for the default dashboard. The
+[one- and two-run report commands](#report-one-run-or-compare-two) and the
+[standalone comparison renderer](#finish-a-v2-declaration-after-registration)
+remain available for their respective saved-run reports.
+
+### Add a saved application evaluation
+
+In a private copy of a `wp6b-selection-v1` selection, add a group for each
+configuration with a unique public label. Set distinct positive trial ordinals
+within the group. Each completed trial references its registered
+`manifest.json` and the SHA-256 of its exact bytes. References resolve relative
+to the selection file. Keep a copy beside the original selection or adjust
+references when moving it.
+
+```json
+{
+  "schema": "wp6b-selection-v1",
+  "groups": [
+    {
+      "label": "Pinned application evaluation",
+      "trials": [
+        {
+          "trial": 1,
+          "path": "saved/trial-01/manifest.json",
+          "sha256": "<manifest SHA-256>"
+        }
+      ]
+    }
+  ]
+}
+```
+
+Group fixtures and interrupted runs separately from empirical application
+trials. For a terminal interrupted run, reference its `partial_task_run.json`
+with its digest and an ISO `date`. It appears in Evaluation History and stays
+outside empirical totals.
+
+New groups supply their own application views and History records. The curated
+studies and their deployment decisions retain their original scope. The
+historical comparison uses the optional `reviewed_comparison` binding with the
+paired-metrics file `path`, its `sha256` and the ordered, zero-based `groups`
+for the exact manifest arms. Its optional `semantic_review` binds the original
+worksheet by path and digest. Preserve the binding and group order when adding
+a group to that edition. Omit the binding for a standalone selection of other
+runs. For a new comparison or qualitative review, use the
+[V2 declaration](#finish-a-v2-declaration-after-registration) or
+[private worksheet](#use-the-private-semantic-worksheet) with the new evidence.
+
+### Promote a reviewed edition
+
+Keep generated HTML private during review. Check the evidence projection,
+comparison scope, offline browser rendering and SHA-256. After separate
+publication approval, copy the reviewed HTML byte for byte to
+[`reports/evaluation/evaluation-report.html`](../reports/evaluation/evaluation-report.html)
+and verify the destination digest against the reviewed file. Keep selections,
+raw evidence and review records private. Routine regeneration uses a fresh
+private output path and leaves the archived editions and frozen `latest.*`
+compatibility files intact.
+
 ## Offline fixtures
 
 The joint Groq qualification can be replayed in a credential-free checkout with
@@ -898,10 +974,14 @@ August references, and publication indexes remain under
 `reports/evaluation`. The ordinary report command replaces the prior history
 scan and campaign publication command for current runs. Historical aggregate
 editions can be rerendered at the recorded revision with their original inputs.
+The `latest.md`, `latest.json` and `latest_provenance.json` paths are frozen
+aliases for the October consolidated edition. Its companion inputs sit beside
+the [archived provenance](../reports/evaluation/history/system-evaluation-v2-controlled-observations-1640fed21174/provenance.json).
 
 This example reproduces the consolidated controlled-observation edition at
 `5d941b9`. Use the installed project Python and an isolated export and output
-directory.
+directory. The input paths in this command refer to that revision's original
+tree.
 
 ```bash
 ARCHIVE="$(mktemp -d)"

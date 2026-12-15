@@ -77,7 +77,9 @@ For detailed setup instructions, service configuration, and available testing op
 
 ## Evaluation results
 
-The [evaluation overview](reports/evaluation/README.md) and [detailed system report](reports/evaluation/latest.md) describe historical August and October 2026 observations, not every later code revision. August recorded 6 / 12 imported-trace passes and 10 / 15 live passes. October recorded 10 / 12 completed live passes, two failures, and three interrupted executions out of 15 planned. These are deterministic contract results, not answer-quality scores. October judge quality is unavailable after one HTTP 429; three other eligible assessments were unstarted.
+Open the [standalone evaluation dashboard](reports/evaluation/evaluation-report.html) in a browser to explore saved application trials, case timelines, and component studies offline. The [evaluation overview](reports/evaluation/README.md) links to the [dated reports](reports/evaluation/index.md) and the [dashboard regeneration workflow](docs/full_evaluation_report_runbook.md#regenerate-the-evaluation-dashboard).
+
+The August and October 2026 reports describe their recorded versions. August recorded 6 / 12 imported-trace passes and 10 / 15 live passes. October recorded 10 / 12 completed live passes, two failures, and three interrupted executions out of 15 planned. These are deterministic contract results, not answer-quality scores. October judge quality is unavailable after one HTTP 429; three other eligible assessments were unstarted.
 
 The [separate optimization experiment](reports/evaluation/experiments/README.md) compares retrieval variants and does not supply system-evaluation scores.
 
@@ -138,4 +140,4 @@ Controlled live evaluations use a fresh output directory and keep a private chec
 | --- | --- |
 | [Project overview](docs/project_overview.md) | Architecture, configuration and offline checks |
 | [Data pipeline runbook](docs/optimized_pipeline_runbook.md) | Preparing storage and starting the app |
-| [Evaluation evidence](reports/evaluation/README.md) | Latest results, history, methodology and publication instructions |
+| [Evaluation evidence](reports/evaluation/README.md) | Dashboard, historical results and methodology |

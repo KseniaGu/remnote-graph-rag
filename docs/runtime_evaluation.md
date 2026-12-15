@@ -39,6 +39,7 @@ origin, evidence population, and collection status. [Learner task review](../bac
 | `backend/evaluation/learner_tasks.py` and `task_benchmark.py` | Draft learner rubric, conditional episodes, scripted observations and saved-only reread. |
 | `scripts/evaluate.py` | Entry point for retrieval, runtime and scripted learner suites. |
 | `scripts/build_evaluation_report.py` | Offline JSON and Markdown for one saved run or an explicit comparison. |
+| `scripts/build_evaluation_dashboard.py` | Standalone HTML from [registered application trials](full_evaluation_report_runbook.md#regenerate-the-evaluation-dashboard). |
 
 The authoritative contracts are
 [`backend/evaluation/cases/retrieval/benchmark_cases.jsonl`](../backend/evaluation/cases/retrieval/benchmark_cases.jsonl)
