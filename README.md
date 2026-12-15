@@ -8,7 +8,7 @@
 
 A learning and technical interview practice app for developers working with a personal [RemNote](https://www.remnote.com) knowledge base. It turns exported notes into searchable evidence and a concept graph, then supports explanations, web research, guided practice, and interactive graph exploration through chat.
 
-## [Try the live demo ↗](https://remnote-graph-rag-frontend-et6s3zquja-ew.a.run.app/)
+## [Live Demo](https://remnote-graph-rag-frontend-et6s3zquja-ew.a.run.app/) · [Evaluation Dashboard](reports/evaluation/README.md)
 
 Start with a sample prompt, then explore a concept map and inspect its sources.
 
@@ -70,14 +70,25 @@ Run these checks from a checkout without a `.env` file. They use synthetic data 
 For detailed setup instructions, service configuration, and available testing options, see the [project documentation](docs/project_overview.md).
 
 
-## Evaluation results
+## Evaluation and optimization
 
-The [evaluation overview](reports/evaluation/README.md) and [detailed system report](reports/evaluation/latest.md) describe historical August and October 2026 observations, not every later code revision. August recorded 6 / 12 imported-trace passes and 10 / 15 live passes. October recorded 10 / 12 completed live passes, two failures, and three interrupted executions out of 15 planned. These are deterministic contract results, not answer-quality scores. October judge quality is unavailable after one HTTP 429; three other eligible assessments were unstarted.
+The evaluation program uses versioned retrieval benchmarks, multi-turn learner
+tasks, and registered runs to measure grounding, agent behavior, answer quality,
+and delivery. Its controlled comparisons show where better retrieval coverage or
+a faster first useful response came with quality or reliability trade-offs.
 
-The [separate optimization experiment](reports/evaluation/experiments/README.md) compares retrieval variants and does not supply system-evaluation scores.
+GitHub Pages publication is pending. Download the
+[standalone dashboard](reports/evaluation/evaluation-report.html) to explore the
+results offline, or start with the [evaluation overview](reports/evaluation/README.md)
+and [historical reports](reports/evaluation/index.md).
+
+The evaluation implementation, observability tooling, and application
+experiments are maintained on
+[`evaluation-observability`](https://github.com/KseniaGu/remnote-graph-rag/tree/evaluation-observability).
+The dashboard release leaves the application on `main` and the live demo unchanged.
 
 | Documentation | Purpose |
 | --- | --- |
 | [Project overview](docs/project_overview.md) | Architecture, configuration and offline checks |
 | [Data pipeline runbook](docs/optimized_pipeline_runbook.md) | Preparing storage and starting the app |
-| [Evaluation evidence](reports/evaluation/README.md) | Latest results, history, methodology and publication instructions |
+| [Evaluation evidence](reports/evaluation/README.md) | Dashboard, findings, methodology and historical results |

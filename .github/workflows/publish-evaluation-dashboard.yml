@@ -1,0 +1,58 @@
+name: Publish Evaluation Dashboard
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: evaluation-dashboard-pages
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the selected revision
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Verify and package the approved dashboard
+        shell: bash
+        run: |
+          approved=$(cat reports/evaluation/evaluation-report.sha256)
+          if [[ ! "$approved" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Expected a single approved SHA-256 digest"
+            exit 1
+          fi
+          site="$RUNNER_TEMP/evaluation-dashboard"
+          mkdir "$site"
+          cp reports/evaluation/evaluation-report.html "$site/index.html"
+          printf '%s  %s\n' "$approved" "$site/index.html" | sha256sum --check --strict
+
+      - name: Upload dashboard to Pages
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: ${{ runner.temp }}/evaluation-dashboard
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Deploy dashboard to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
