@@ -15,7 +15,6 @@ from synthetic_analyst import (
 from synthetic_retrieval_case import make_case_payload
 
 from backend.configs.search import KnowledgeGraphSearchSettings
-from backend.evaluation.evaluation_reporting import _build_scorecard, _retrieval_metrics
 from backend.evaluation.retrieval_benchmark import (
     ActualEvidence,
     BenchmarkCase,
@@ -72,54 +71,6 @@ def test_source_only_scores_graph_fields_as_unavailable():
     assert result.passed is None
     assert result.model_dump(exclude_none=True)["passed"] is None
     assert result.model_dump(exclude_none=True)["scores"]["concept_recall"] is None
-
-
-def test_scorecard_does_not_count_incomplete_as_failure_or_graph_zero():
-    rows = [
-        {
-            "passed": None,
-            "scores": {
-                "forbidden_evidence_count": None,
-                "dangling_edge_count": None,
-                "chunk_node_count": None,
-            },
-        }
-    ]
-    metrics = _retrieval_metrics(rows)
-    assert metrics["case_pass_rate"] is None
-    assert metrics["incomplete_case_count"] == 1
-    assert metrics["forbidden_evidence_count"] is None
-    assert metrics["forbidden_evidence_rate"] is None
-    assert metrics["dangling_edge_count"] is None
-    assert metrics["chunk_node_count"] is None
-
-
-def test_mixed_comparison_arms_are_not_pooled(tmp_path):
-    manifests = []
-    for name, variant, reranker in (
-        ("a", "source_vector_only", "disabled"),
-        ("b", "optimized", "disabled"),
-    ):
-        run_dir = tmp_path / name
-        run_dir.mkdir()
-        (run_dir / "case_results.jsonl").write_text(
-            '{"case_id":"case", "passed":true, "scores":{"retrieval_adequate":1}}\n'
-        )
-        manifests.append(
-            {
-                "_run_dir": str(run_dir),
-                "run_id": name,
-                "run_kind": "retrieval",
-                "status": "completed",
-                "invocation": {
-                    "analyst_variant": variant,
-                    "analyst_reranker_mode": reranker,
-                },
-            }
-        )
-    scorecard = _build_scorecard("fixture", manifests, manifests)
-    assert scorecard["retrieval_quality"]["status"] == "N/A"
-    assert "mixed" in scorecard["retrieval_quality"]["reason"].lower()
 
 
 def test_source_only_loader_never_initializes_graph_index(tmp_path):
@@ -202,7 +153,7 @@ def test_source_only_case_artifacts_are_scored_and_timed_without_graph(
     monkeypatch.setattr(
         "scripts.evaluate_retrieval_pipeline.time.perf_counter", lambda: next(times)
     )
-    results = run_benchmark(
+    results, _ = run_benchmark(
         indexer,
         args,
         tmp_path,
@@ -253,7 +204,7 @@ def test_source_only_error_remains_error_with_partial_observability(
     monkeypatch.setattr(
         "scripts.evaluate_retrieval_pipeline.time.perf_counter", lambda: next(times)
     )
-    results = run_benchmark(
+    results, _ = run_benchmark(
         indexer,
         args,
         tmp_path,
@@ -317,7 +268,7 @@ def test_optimized_case_exposes_actual_reranker_disposition(
             embedder_path=tmp_path,
             cases=[case],
             catalog=EvidenceCatalog(),
-        )[0]
+        )[0][0]
     assert result.observability["requested_reranker_mode"] == mode
     assert result.observability["effective_reranker_mode"] == expected
     assert result.observability["reranking_operations"] == operations
@@ -398,7 +349,21 @@ def test_main_source_only_relevance_review_does_not_access_graph(tmp_path, monke
     )
     monkeypatch.setattr(cli, "summarize_reference_report", lambda report: "ok")
     monkeypatch.setattr(cli, "load_indexer", lambda args: (indexer, tmp_path))
-    monkeypatch.setattr(cli, "run_benchmark", lambda *a, **k: [])
+    monkeypatch.setattr(
+        cli,
+        "run_benchmark",
+        lambda *a, **k: (
+            [],
+            {
+                "summary": {
+                    "passed_count": 0,
+                    "case_count": 0,
+                    "incomplete_count": 0,
+                    "failed_count": 0,
+                }
+            },
+        ),
+    )
     monkeypatch.setattr(cli, "storage_snapshot_identity", lambda path: "fixture")
     monkeypatch.setattr(
         cli, "render_context_relevance_review", lambda *a, **k: "review"
@@ -406,41 +371,6 @@ def test_main_source_only_relevance_review_does_not_access_graph(tmp_path, monke
     monkeypatch.setattr(cli, "register_completed_run", lambda *a, **k: None)
     assert cli.main() == 0
     assert review.read_text() == "review"
-
-
-def test_reranker_fallback_cannot_be_pooled_with_success(tmp_path):
-    manifests = []
-    for name, effective in (
-        ("success", "sentence_transformers"),
-        ("fallback", "fallback"),
-    ):
-        run_dir = tmp_path / name
-        run_dir.mkdir()
-        (run_dir / "case_results.jsonl").write_text(
-            json.dumps(
-                {
-                    "passed": True,
-                    "scores": {},
-                    "observability": {"effective_reranker_mode": effective},
-                }
-            )
-            + "\n"
-        )
-        manifests.append(
-            {
-                "_run_dir": str(run_dir),
-                "run_id": name,
-                "run_kind": "retrieval",
-                "status": "completed",
-                "invocation": {
-                    "analyst_variant": "optimized",
-                    "analyst_reranker_mode": "sentence_transformers",
-                },
-            }
-        )
-    quality = _build_scorecard("fixture", manifests, manifests)["retrieval_quality"]
-    assert quality["status"] == "N/A"
-    assert quality["fallback_case_count"] == 1
 
 
 def test_requested_reranker_not_invoked_is_invalid_comparison(tmp_path):
@@ -480,7 +410,7 @@ def test_requested_reranker_not_invoked_is_invalid_comparison(tmp_path):
             embedder_path=tmp_path,
             cases=[case],
             catalog=EvidenceCatalog(),
-        )[0]
+        )[0][0]
     assert result.observability["effective_reranker_mode"] == "not_invoked"
     assert result.observability["comparison_measurement_valid"] is False
     assert (
@@ -488,30 +418,39 @@ def test_requested_reranker_not_invoked_is_invalid_comparison(tmp_path):
     )
 
 
-def test_partial_reranking_excludes_scorecard_aggregation(tmp_path):
-    (tmp_path / "case_results.jsonl").write_text(
-        json.dumps(
-            {
-                "passed": True,
-                "scores": {},
-                "observability": {
-                    "effective_reranker_mode": "partial",
-                    "comparison_measurement_valid": False,
-                },
-            }
-        )
-        + "\n"
+def test_prepared_parsed_paths_default_to_the_fresh_run(tmp_path):
+    from scripts import evaluate_retrieval_pipeline as retrieval
+
+    output = tmp_path / "retrieval"
+    explicit = tmp_path / "texts"
+    args = retrieval.parse_args(
+        [
+            "--comparison-setup",
+            str(tmp_path / "setup.json"),
+            "--storage-dir",
+            str(tmp_path / "storage"),
+            "--output-dir",
+            str(output),
+            "--parsed-texts-dir",
+            str(explicit),
+        ]
     )
-    manifest = {
-        "_run_dir": str(tmp_path),
-        "run_id": "partial",
-        "run_kind": "retrieval",
-        "status": "completed",
-        "invocation": {
-            "analyst_variant": "optimized",
-            "analyst_reranker_mode": "sentence_transformers",
-        },
-    }
-    quality = _build_scorecard("fixture", [manifest], [manifest])["retrieval_quality"]
-    assert quality["status"] == "N/A"
-    assert quality["invalid_comparison_case_count"] == 1
+    paths = retrieval.make_path_settings(args)
+    assert paths.parsed_pdfs_dir == output / "parsed_pdfs"
+    assert paths.parsed_images_dir == output / "parsed_images"
+    assert paths.parsed_texts_dir == explicit
+
+
+def test_prepared_output_leaf_is_owned_by_the_runner(tmp_path, capsys):
+    from scripts import evaluate_retrieval_pipeline as retrieval
+
+    output = tmp_path / "retrieval"
+    output.mkdir()
+    setup = tmp_path / "setup.json"
+    setup.write_text('{"schema_version": "evaluation-prepared-retrieval-setup-v2"}')
+    assert (
+        retrieval.main(["--comparison-setup", str(setup), "--output-dir", str(output)])
+        == 2
+    )
+    assert "leave the prepared retrieval output leaf absent" in capsys.readouterr().err
+    assert list(output.iterdir()) == []

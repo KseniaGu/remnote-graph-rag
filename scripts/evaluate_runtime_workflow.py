@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -17,19 +18,34 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.configs.search import KnowledgeGraphSearchSettings  # noqa: E402
+from backend.evaluation.application_judge_evidence import (  # noqa: E402
+    APPLICATION_TEXT_DIMENSIONS,
+    verify_analyst_input,
+)
 from backend.evaluation.evaluation_reporting import (  # noqa: E402
     DEFAULT_EVALUATION_ROOT,
+    LIVE_RUNTIME_CHECKPOINT,
+    TASK_RUN_CHECKPOINT,
     allocate_run_dir,
+    content_sha256,
     current_evaluation_fingerprint,
     is_evaluation_report_schema,
     register_completed_run,
     register_failed_run,
+    registered_task_execution,
+    require_private_evaluation_output,
 )
+from backend.evaluation.learner_tasks import (  # noqa: E402
+    Observation,
+    runtime_scenarios,
+)
+from backend.evaluation.private_review import PRIVATE_REVIEW_MAX_BYTES  # noqa: E402
 from backend.evaluation.request_guard import EvaluationGuard  # noqa: E402
 from backend.evaluation.runtime_evaluation import (  # noqa: E402
     SEMANTIC_JUDGE_OUTPUT_TOKEN_LIMITS,
     SEMANTIC_JUDGE_RUBRICS,
-    evaluate_with_agentevals,
+    RuntimeRecord,
+    RuntimeScenario,
     evaluate_with_openevals_judge,
     load_runtime_records,
     load_runtime_scenarios,
@@ -39,6 +55,12 @@ from backend.evaluation.runtime_evaluation import (  # noqa: E402
     write_runtime_artifacts,
 )
 from backend.evaluation.runtime_live import run_controlled_live_scenario  # noqa: E402
+from backend.evaluation.saved_run_report import (  # noqa: E402
+    _digest,
+    _provider_identity,
+    review_saved_execution,
+)
+from backend.evaluation.task_benchmark import registered_task_suite  # noqa: E402
 from backend.utils.chat_limits import (  # noqa: E402
     EvaluationBudgetUnavailable,
     bind_evaluation_budget,
@@ -61,12 +83,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     _add_common_args(offline)
     offline.add_argument("--trace-export", type=Path, default=DEFAULT_TRACE_EXPORT)
-    offline.add_argument(
-        "--framework",
-        choices=("none", "agentevals"),
-        default="none",
-        help="Optional non-gating trajectory cross-check (default: none).",
-    )
 
     live = subparsers.add_parser(
         "live", help="Explicitly invoke selected cases through the compiled workflow."
@@ -101,17 +117,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     live.add_argument(
         "--allow-tavily",
         action="store_true",
-        help="Allow cases whose contract requires deep_web_research.",
+        help="Allow Tavily with a positive --max-web-attempts (required by web cases).",
     )
     live.add_argument(
         "--allow-expanded-live-suite",
         action="store_true",
         help="Permit more than three total live runs after explicit quota review.",
-    )
-    live.add_argument(
-        "--framework",
-        choices=("none", "agentevals"),
-        default="none",
     )
 
     judge = subparsers.add_parser(
@@ -121,6 +132,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     _add_budget_args(judge)
     judge.add_argument("--judge-provider", choices=("openrouter",))
     judge.add_argument("--judge-model")
+    judge.add_argument(
+        "--comparison-setup",
+        type=Path,
+        help="Private declared judge setup with a plan, source manifest and human-label digest.",
+    )
+    judge.add_argument(
+        "--private-scratch",
+        type=Path,
+        help="Approved owner-only /tmp directory containing application judge output.",
+    )
     source = judge.add_mutually_exclusive_group(required=True)
     source.add_argument("--source-run", help="Exact evaluation run ID, or latest.")
     source.add_argument(
@@ -166,12 +187,18 @@ def _add_budget_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _evaluation_session(args: argparse.Namespace, output_dir: Path) -> EvaluationGuard:
-    if (output_dir / "manifest.json").exists() or (
-        output_dir / "partial_judge_results.jsonl"
-    ).exists():
-        args._active_output_dir = None
-        raise ValueError("evaluation output already has a manifest")
+def _require_unused_output(output_dir: Path) -> None:
+    for name in (
+        "manifest.json",
+        LIVE_RUNTIME_CHECKPOINT,
+        "partial_judge_results.jsonl",
+    ):
+        path = output_dir / name
+        if path.exists() or path.is_symlink():
+            raise ValueError(f"evaluation output already contains {name}: {output_dir}")
+
+
+def _evaluation_session(args: argparse.Namespace) -> EvaluationGuard:
     if args.provider_quota is None or args.max_provider_attempts is None:
         raise ValueError(
             "live/judge requires --provider-quota and --max-provider-attempts"
@@ -194,15 +221,40 @@ def _evaluation_session(args: argparse.Namespace, output_dir: Path) -> Evaluatio
         bool(getattr(args, "allow_tavily", False))
         and getattr(args, "max_web_attempts", 0) > 0
     )
-    args._budget = guard
     return guard
 
 
 @asynccontextmanager
 async def _live_session(args: argparse.Namespace, output_dir: Path):
-    async with _evaluation_session(args, output_dir) as guard:
+    _require_unused_output(output_dir)
+    async with _evaluation_session(args) as guard:
+        # Recheck under the shared guard in case another run claimed it first.
+        _require_unused_output(output_dir)
+        os.makedirs(output_dir, mode=0o700, exist_ok=True)
+        checkpoint = output_dir / LIVE_RUNTIME_CHECKPOINT
+        fd = os.open(checkpoint, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        args._active_output_dir = output_dir
+        args._budget = guard
+        os.close(fd)
         with bind_evaluation_budget(guard):
-            yield guard
+            yield guard, checkpoint
+
+
+def _checkpoint_live_records(path: Path, records: list[RuntimeRecord]) -> None:
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            for record in records:
+                handle.write(record.model_dump_json(exclude_none=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
@@ -225,7 +277,9 @@ def _default_output_dir(command: str, evaluation_root: Path) -> Path:
 
 def run_offline(args: argparse.Namespace) -> int:
     output_dir = args.output_dir or _default_output_dir("offline", args.evaluation_root)
+    _require_unused_output(output_dir)
     args._active_output_dir = output_dir
+    scenario_contract = hashlib.sha256(args.scenarios.read_bytes()).hexdigest()
     scenarios = load_runtime_scenarios(args.scenarios)
     runs = load_trace_export(args.trace_export)
     records = normalize_trace_export(runs, scenarios)
@@ -234,19 +288,11 @@ def run_offline(args: argparse.Namespace) -> int:
         score_runtime_record(scenario_by_id[record.scenario_id], record)
         for record in records
     ]
-    framework_results = None
-    if args.framework == "agentevals":
-        framework_results = [
-            evaluate_with_agentevals(scenario_by_id[record.scenario_id], record)
-            for record in records
-        ]
-    output_dir = args._active_output_dir
-    summary = write_runtime_artifacts(
+    summary, metadata = write_runtime_artifacts(
         output_dir,
         records,
         results,
         source=str(args.trace_export),
-        framework_results=framework_results,
     )
     register_completed_run(
         output_dir,
@@ -254,7 +300,6 @@ def run_offline(args: argparse.Namespace) -> int:
         invocation={
             "trace_export": str(args.trace_export),
             "scenarios": str(args.scenarios),
-            "framework": args.framework,
         },
         configuration={
             "trace_source_configuration_status": sorted(
@@ -268,7 +313,7 @@ def run_offline(args: argparse.Namespace) -> int:
             ),
             "scenario_versions": {item.id: item.version for item in scenarios},
         },
-        evaluation_root=args.evaluation_root,
+        metadata={**metadata, "scenario_contract_sha256": scenario_contract},
     )
     print(
         f"Offline evaluation wrote {len(records)} records to {output_dir} "
@@ -292,6 +337,7 @@ async def run_live(args: argparse.Namespace) -> int:
         raise ValueError("live evaluation requires --confirm-provider-calls")
     repetitions = _live_repetitions(args)
 
+    scenario_contract = hashlib.sha256(args.scenarios.read_bytes()).hexdigest()
     scenarios = load_runtime_scenarios(args.scenarios)
     scenario_by_id = {scenario.id: scenario for scenario in scenarios}
     unknown = sorted(set(args.case_id) - set(scenario_by_id))
@@ -309,10 +355,16 @@ async def run_live(args: argparse.Namespace) -> int:
         for scenario in selected
         if "deep_web_research" in scenario.expectations.required_tools
     ]
-    if tavily_cases and not args.allow_tavily:
-        raise ValueError(
-            "Tavily is disabled; add --allow-tavily for: " + ", ".join(tavily_cases)
-        )
+    missing_web_flags = []
+    if not args.allow_tavily and (tavily_cases or args.max_web_attempts > 0):
+        missing_web_flags.append("--allow-tavily")
+    if tavily_cases and args.max_web_attempts <= 0:
+        missing_web_flags.append("a positive --max-web-attempts")
+    if missing_web_flags:
+        cases = f" for {', '.join(tavily_cases)}" if tavily_cases else ""
+        raise ValueError(f"Tavily requires {' and '.join(missing_web_flags)}{cases}")
+    if args.max_web_attempts < 0:
+        raise ValueError("--max-web-attempts must be nonnegative")
 
     search_settings = KnowledgeGraphSearchSettings()
     if search_settings.analyst_retrieval_mode != "legacy_vector_context":
@@ -323,9 +375,7 @@ async def run_live(args: argparse.Namespace) -> int:
         raise ValueError("runtime evaluation requires optimized Visualizer mode")
 
     output_dir = args.output_dir or _default_output_dir("live", args.evaluation_root)
-    args._active_output_dir = output_dir
-
-    async with _live_session(args, output_dir) as budget:
+    async with _live_session(args, output_dir) as (budget, checkpoint):
         max_expected_provider_calls = sum(
             scenario.expectations.budgets.max_provider_attempts or 6
             for scenario in selected
@@ -334,7 +384,7 @@ async def run_live(args: argparse.Namespace) -> int:
             "Controlled live plan: "
             f"cases={[scenario.id for scenario in selected]}, repetitions={repetitions}, "
             f"maximum configured provider attempts={max_expected_provider_calls}, "
-            f"Tavily={'enabled' if args.allow_tavily else 'disabled'}, judge=disabled."
+            f"Tavily={'enabled' if budget.allow_tavily else 'disabled'}, judge=disabled."
         )
 
         records = []
@@ -354,23 +404,16 @@ async def run_live(args: argparse.Namespace) -> int:
                 )
                 record.provenance["evaluation_guard"] = budget.provenance()
                 records.append(record)
+                _checkpoint_live_records(checkpoint, records)
         results = [
             score_runtime_record(scenario_by_id[record.scenario_id], record)
             for record in records
         ]
-        framework_results = None
-        if args.framework == "agentevals":
-            framework_results = [
-                evaluate_with_agentevals(scenario_by_id[record.scenario_id], record)
-                for record in records
-            ]
-        output_dir = args._active_output_dir
-        summary = write_runtime_artifacts(
+        summary, metadata = write_runtime_artifacts(
             output_dir,
             records,
             results,
             source="controlled_live",
-            framework_results=framework_results,
         )
         register_completed_run(
             output_dir,
@@ -379,7 +422,6 @@ async def run_live(args: argparse.Namespace) -> int:
                 "case_ids": [item.id for item in selected],
                 "repetitions": args.repetitions,
                 "selected_repetitions": repetitions,
-                "framework": args.framework,
                 "allow_tavily": args.allow_tavily,
             },
             configuration={
@@ -388,8 +430,9 @@ async def run_live(args: argparse.Namespace) -> int:
                 "scenario_versions": {item.id: item.version for item in selected},
                 "evaluation_guard": budget.provenance(),
             },
-            evaluation_root=args.evaluation_root,
+            metadata={**metadata, "scenario_contract_sha256": scenario_contract},
         )
+        checkpoint.unlink()
         actual_attempts = (
             sum(record.usage.provider_attempts for record in records)
             if all(record.usage.provider_attempts is not None for record in records)
@@ -404,6 +447,37 @@ async def run_live(args: argparse.Namespace) -> int:
         return 0
 
 
+def _run_manifest(path: Path) -> dict:
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+    return manifest if isinstance(manifest, dict) else {}
+
+
+def _requires_live_registration(directory):
+    return any(
+        path.exists() or path.is_symlink()
+        for path in (
+            directory / LIVE_RUNTIME_CHECKPOINT,
+            directory / TASK_RUN_CHECKPOINT,
+            directory / "task_observations.json",
+        )
+    )
+
+
+def _registered_runtime_source(manifest, directory):
+    kind = manifest.get("run_kind")
+    return (
+        is_evaluation_report_schema(manifest.get("report_schema_version"))
+        and manifest.get("status") == "completed"
+        and (
+            kind == "live"
+            or (kind == "offline" and not _requires_live_registration(directory))
+        )
+    )
+
+
 def _resolve_source_records(
     source_run: str | None,
     records_path: Path | None,
@@ -414,20 +488,30 @@ def _resolve_source_records(
         return records_path
     run_root = evaluation_root / "runs"
     if source_run != "latest":
-        candidate = run_root / str(source_run) / "runtime_records.jsonl"
+        run_id = str(source_run)
+        if Path(run_id).name != run_id or run_id in {"", ".", ".."}:
+            raise ValueError("source run ID must be a single directory name")
+        candidate = run_root / run_id / "runtime_records.jsonl"
+        manifest_path = candidate.parent / "manifest.json"
+        manifest = _run_manifest(manifest_path)
+        registered = is_evaluation_report_schema(manifest.get("report_schema_version"))
+        if (registered and manifest.get("status") != "completed") or (
+            _requires_live_registration(candidate.parent)
+            and not _registered_runtime_source(manifest, candidate.parent)
+        ):
+            raise ValueError(f"runtime source run is incomplete: {source_run}")
         if not candidate.is_file():
             raise ValueError(f"runtime source run not found: {source_run}")
         return candidate
     current_fingerprint = current_evaluation_fingerprint()
     candidates: list[tuple[str, Path]] = []
     for manifest_path in run_root.glob("*/manifest.json"):
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = _run_manifest(manifest_path)
         candidate = manifest_path.parent / "runtime_records.jsonl"
         if (
-            not is_evaluation_report_schema(manifest.get("report_schema_version"))
+            not _registered_runtime_source(manifest, candidate.parent)
+            or manifest.get("comparison_fixture") is True
             or manifest.get("evaluation_fingerprint") != current_fingerprint
-            or manifest.get("status") != "completed"
-            or manifest.get("run_kind") not in {"offline", "live"}
             or not candidate.is_file()
         ):
             continue
@@ -439,6 +523,138 @@ def _resolve_source_records(
     return max(candidates, key=lambda item: item[0])[1]
 
 
+def _declared_judge_source(
+    path, records_path, source_digest, records, *, verified_applications=()
+):
+    setup = json.loads(path.read_bytes())
+    keys = ("plan_sha256", "source_manifest_sha256", "human_labels_sha256")
+    if not all(_digest(setup.get(key)) for key in keys):
+        raise ValueError("judge comparison setup requires reviewed SHA-256 identities")
+    source_bytes = (records_path.parent / "manifest.json").read_bytes()
+    manifest = json.loads(source_bytes)
+    controls = manifest.get("comparison_controls")
+    if (
+        not controls
+        or manifest.get("status") != "completed"
+        or hashlib.sha256(source_bytes).hexdigest() != setup["source_manifest_sha256"]
+        or manifest.get("artifact_sha256", {}).get(records_path.name) != source_digest
+        or any(
+            record.provenance.get("evidence_population") != "generated_response"
+            or (
+                record.run_id not in verified_applications
+                and (
+                    "application_judge_evidence" in record.provenance
+                    or record.provenance.get("bounded_evidence_matches_delivery")
+                    is not True
+                )
+            )
+            or not all(
+                _digest(record.provenance.get(key))
+                for key in ("delivery_sha256", "admitted_evidence_sha256")
+            )
+            for record in records
+        )
+    ):
+        raise ValueError("judge source or exact admitted evidence is unverified")
+    return {
+        "comparison_plan_sha256": setup["plan_sha256"],
+        "comparison_controls": {
+            **controls,
+            "case_set": content_sha256(
+                sorted(
+                    (record.scenario_id, record.scenario_version, record.repetition)
+                    for record in records
+                )
+            ),
+            "human_labels": setup["human_labels_sha256"],
+        },
+        "storage_snapshot": manifest.get("storage_snapshot"),
+        "storage_backend": manifest.get("storage_backend"),
+    }
+
+
+def _saved_application_inputs(records_path, manifest, manifest_sha, setup_path, jobs):
+    verified_inputs = {}
+    approved_context_bytes = None
+    for _, record, dimension in jobs:
+        if (
+            dimension not in APPLICATION_TEXT_DIMENSIONS
+            or "application_judge_evidence" not in record.provenance
+            or record.run_id in verified_inputs
+        ):
+            continue
+        reference = record.provenance["application_judge_evidence"]
+        if (
+            manifest is None
+            or manifest.get("evidence_population") != "generated_response"
+            or record.provenance.get("evidence_population") != "generated_response"
+            or record.scenario_id not in manifest.get("application_review_turns", [])
+        ):
+            raise ValueError(
+                "verified Analyst evidence is unavailable for the selected turn"
+            )
+        if (
+            not isinstance(reference, dict)
+            or reference.get("availability") != "verified"
+        ):
+            code = reference.get("reason") if isinstance(reference, dict) else None
+            reason = (
+                {
+                    "private_capture_size_limit": "private capture size limit",
+                    "response_binding_capture_failed": "response binding capture failed",
+                }.get(code)
+                if isinstance(code, str)
+                else None
+            )
+            raise ValueError(
+                "verified Analyst evidence is unavailable for the selected turn"
+                + (f" ({reason})" if reason else "")
+            )
+        if setup_path is None:
+            raise ValueError("private model input requires a declared judge setup")
+        if approved_context_bytes is None:
+            setup = json.loads(setup_path.read_bytes())
+            budget = setup.get("application_context_max_bytes")
+            if (
+                setup.get("source_manifest_sha256") != manifest_sha
+                or type(budget) is not int
+                or not 0 < budget <= PRIVATE_REVIEW_MAX_BYTES
+            ):
+                raise ValueError(
+                    "private model input requires an approved source and context budget"
+                )
+            approved_context_bytes = budget
+
+        reviewed = review_saved_execution(
+            records_path.parent, record=record, manifest_sha256=manifest_sha
+        )
+        observation = Observation.model_validate(reviewed["task_observation"])
+        verified = verify_analyst_input(observation)
+        if (
+            verified is None
+            or RuntimeRecord.model_validate(reviewed["execution"]) != record
+            or observation.submission.input != record.input
+            or observation.runtime.final_response != record.final_response
+            or content_sha256([observation.response.model_dump(mode="json"), None])
+            != record.provenance.get("delivery_sha256")
+            or content_sha256([observation.admitted_response_evidence, None])
+            != record.provenance.get("admitted_evidence_sha256")
+            or verified.reference != reference
+        ):
+            raise ValueError(
+                "private model input does not match the registered delivery"
+            )
+        if (
+            actual_bytes := verified.reference["context_bytes"]
+        ) > approved_context_bytes:
+            raise ValueError(
+                f"exact private model input exceeds the approved context budget "
+                f"({actual_bytes} bytes, {approved_context_bytes} bytes approved)"
+            )
+        verified_inputs[record.run_id] = verified
+    return verified_inputs, approved_context_bytes
+
+
 def run_judge(args: argparse.Namespace) -> int:
     if not args.confirm_provider_calls:
         raise ValueError("judge evaluation requires --confirm-provider-calls")
@@ -446,13 +662,8 @@ def run_judge(args: argparse.Namespace) -> int:
         raise ValueError("--repetition must be positive")
 
     output_dir = args.output_dir or _default_output_dir("judge", args.evaluation_root)
-    args._active_output_dir = output_dir
+    _require_unused_output(output_dir)
 
-    scenarios = load_runtime_scenarios(args.scenarios)
-    scenario_by_id = {scenario.id: scenario for scenario in scenarios}
-    unknown = sorted(set(args.case_id) - set(scenario_by_id))
-    if unknown:
-        raise ValueError(f"unknown case IDs: {', '.join(unknown)}")
     records_path = _resolve_source_records(
         args.source_run,
         args.records,
@@ -474,6 +685,60 @@ def run_judge(args: argparse.Namespace) -> int:
                 f"{args.repetition}, found {len(matches)}"
             )
         selected_records.append(matches[0])
+
+    source_manifest = source_manifest_sha256 = None
+    candidate_manifest = _run_manifest(records_path.parent / "manifest.json")
+    is_task_source = (
+        candidate_manifest.get("run_kind") == "live"
+        and "task_observations.json"
+        in (candidate_manifest.get("artifact_sha256") or {})
+    ) or any(
+        "task_observation_sha256" in record.provenance
+        or "application_judge_evidence" in record.provenance
+        for record in selected_records
+    )
+    if is_task_source:
+        if records_path.name != "runtime_records.jsonl":
+            raise ValueError(
+                "application judgments require the original canonical runtime records"
+            )
+        source_manifest, source_manifest_sha256 = registered_task_execution(
+            records_path.parent, records_source_sha256
+        )
+        output_dir = require_private_evaluation_output(
+            output_dir, getattr(args, "private_scratch", None)
+        )
+        if output_dir.exists():
+            raise ValueError("private judge output requires a fresh directory")
+        suite = registered_task_suite(records_path.parent, source_manifest)
+        expectations = runtime_scenarios(suite)
+        unknown = sorted(set(args.case_id) - expectations.keys())
+        if unknown:
+            raise ValueError(
+                f"unknown registered learner case IDs: {', '.join(unknown)}"
+            )
+        if any(record.scenario_version != 1 for record in selected_records):
+            raise ValueError("registered learner case has an unknown scenario version")
+        scenario_by_id = {
+            record.scenario_id: RuntimeScenario(
+                id=record.scenario_id,
+                version=record.scenario_version,
+                input=record.input,
+                review_status="reviewed",
+                description="Selected versioned learner task",
+                expectations=expectations[record.scenario_id],
+            )
+            for record in selected_records
+        }
+        scenario_contract = source_manifest["task_contract_sha256"]
+    else:
+        scenario_contract = hashlib.sha256(args.scenarios.read_bytes()).hexdigest()
+        scenario_by_id = {
+            scenario.id: scenario for scenario in load_runtime_scenarios(args.scenarios)
+        }
+        unknown = sorted(set(args.case_id) - scenario_by_id.keys())
+        if unknown:
+            raise ValueError(f"unknown case IDs: {', '.join(unknown)}")
 
     dimensions = list(dict.fromkeys(args.dimension))
     jobs = [
@@ -497,6 +762,21 @@ def run_judge(args: argparse.Namespace) -> int:
             "--allow-expanded-judge-suite only after quota review and approval"
         )
 
+    setup_path = getattr(args, "comparison_setup", None)
+    verified_inputs, approved_context_bytes = _saved_application_inputs(
+        records_path, source_manifest, source_manifest_sha256, setup_path, jobs
+    )
+    comparison = (
+        _declared_judge_source(
+            setup_path,
+            records_path,
+            records_source_sha256,
+            selected_records,
+            verified_applications=verified_inputs,
+        )
+        if setup_path
+        else {}
+    )
     if not args.judge_provider or not args.judge_model:
         raise ValueError("judge requires separate --judge-provider and --judge-model")
     from backend.configs.enums import ModelRoleType
@@ -522,11 +802,23 @@ def run_judge(args: argparse.Namespace) -> int:
         f"output_limits={output_limits}, retries=0."
     )
     with (
-        _evaluation_session(args, output_dir) as budget,
+        _evaluation_session(args) as budget,
         bind_evaluation_budget(budget),
     ):
+        if is_task_source:
+            output_dir.mkdir(parents=True, mode=0o700)
+        else:
+            _require_unused_output(output_dir)
+        args._active_output_dir = output_dir
+        args._budget = budget
         judge_results = []
         for scenario, record, dimension in jobs:
+            verified = verified_inputs.get(record.run_id)
+            evidence = (
+                verified.judge_item()
+                if verified and dimension == "claim_faithfulness"
+                else None
+            )
             judge_settings = settings.model_copy(
                 update={"temperature": 0.0, "max_tokens": output_limits[dimension]}
             )
@@ -540,7 +832,27 @@ def run_judge(args: argparse.Namespace) -> int:
                 judge_model=model_name,
                 configured_output_token_limit=output_limits[dimension],
                 structured_output_method=args.structured_output_method,
+                **(
+                    {"verified_application_evidence": evidence}
+                    if evidence is not None
+                    else {}
+                ),
             )
+            result.source_observation_sha256 = content_sha256(
+                record.model_dump(mode="json", exclude_none=True)
+            )
+            if (
+                verified is not None
+                or record.provenance.get("bounded_evidence_matches_delivery") is True
+            ):
+                result.delivery_sha256 = record.provenance.get("delivery_sha256")
+                result.admitted_evidence_sha256 = record.provenance.get(
+                    "admitted_evidence_sha256"
+                )
+            if evidence is not None:
+                result.judge_evidence_sha256 = verified.reference[
+                    "judge_evidence_sha256"
+                ]
             judge_results.append(result)
             output_dir.mkdir(parents=True, exist_ok=True)
             fd = os.open(
@@ -562,8 +874,7 @@ def run_judge(args: argparse.Namespace) -> int:
         attempted_calls = sum(
             (result.usage.provider_attempts or 0) for result in judge_results
         )
-        output_dir = args._active_output_dir
-        write_runtime_artifacts(
+        _, metadata = write_runtime_artifacts(
             output_dir,
             published_records,
             scenario_results,
@@ -571,6 +882,39 @@ def run_judge(args: argparse.Namespace) -> int:
             judge_results=judge_results,
             judge_provider_calls=attempted_calls,
         )
+        if comparison:
+            serving = {
+                content_sha256(
+                    [
+                        _provider_identity(result.judge_provider, result.judge_model),
+                        _provider_identity(
+                            result.observed_provider, result.observed_model
+                        ),
+                    ]
+                )
+                for result in judge_results
+                if result.status == "success"
+            }
+            comparison["comparison_controls"].update(
+                judge_model=next(iter(serving)) if len(serving) == 1 else None,
+                judge_settings=content_sha256(
+                    {
+                        "framework": "openevals",
+                        "temperature": 0,
+                        "output_limits": output_limits,
+                        "request_timeout": settings.request_timeout,
+                        "structured_output_method": args.structured_output_method,
+                    }
+                ),
+            )
+            comparison["artifact_sha256"] = {
+                name: hashlib.sha256((output_dir / name).read_bytes()).hexdigest()
+                for name in (
+                    "runtime_records.jsonl",
+                    "case_results.jsonl",
+                    "judge_results.jsonl",
+                )
+            }
         register_completed_run(
             output_dir,
             run_kind="judge",
@@ -578,6 +922,11 @@ def run_judge(args: argparse.Namespace) -> int:
                 "source_run": args.source_run,
                 "records": str(records_path),
                 "source_records_file_sha256": records_source_sha256,
+                **(
+                    {"source_manifest_sha256": source_manifest_sha256}
+                    if source_manifest_sha256
+                    else {}
+                ),
                 "case_ids": list(dict.fromkeys(args.case_id)),
                 "dimensions": dimensions,
                 "repetition": args.repetition,
@@ -588,13 +937,28 @@ def run_judge(args: argparse.Namespace) -> int:
                 "judge_model": model_name,
                 "judge_temperature": 0,
                 "judge_output_token_limits": output_limits,
+                **(
+                    {"application_context_max_bytes": approved_context_bytes}
+                    if approved_context_bytes is not None
+                    else {}
+                ),
                 "judge_structured_output_method": args.structured_output_method,
                 "judge_rubric_versions": dict.fromkeys(
                     dimensions, "runtime-semantic-v2"
                 ),
                 "evaluation_guard": budget.provenance(),
             },
-            evaluation_root=args.evaluation_root,
+            metadata={
+                **metadata,
+                **comparison,
+                **(
+                    {"comparison_fixture": True}
+                    if source_manifest
+                    and source_manifest.get("comparison_fixture") is True
+                    else {}
+                ),
+                "scenario_contract_sha256": scenario_contract,
+            },
         )
         succeeded = sum(result.status == "success" for result in judge_results)
         skipped = sum(result.status == "skipped" for result in judge_results)
@@ -617,14 +981,9 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(run_live(args))
     except (OSError, ValueError, RuntimeError) as exc:
         output_dir = getattr(args, "_active_output_dir", None)
-        manifest_path = output_dir / "manifest.json" if output_dir is not None else None
-        completed = (
-            manifest_path is not None
-            and manifest_path.is_file()
-            and json.loads(manifest_path.read_text(encoding="utf-8")).get("status")
-            == "completed"
-        )
-        if output_dir is not None and not completed:
+        if output_dir is not None and (
+            _run_manifest(output_dir / "manifest.json").get("status") != "completed"
+        ):
             register_failed_run(
                 output_dir,
                 run_kind=args.command,
@@ -636,7 +995,6 @@ def main(argv: list[str] | None = None) -> int:
                     if hasattr(args, "_budget")
                     else None,
                 },
-                evaluation_root=args.evaluation_root,
             )
         print(f"Runtime evaluation failed: {exc}", file=sys.stderr)
         return 2

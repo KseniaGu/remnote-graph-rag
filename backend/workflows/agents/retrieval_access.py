@@ -12,6 +12,12 @@ from llama_index.core.vector_stores import (
 
 from backend.configs.constants import WORKFLOW_LOGGING
 from backend.utils.helpers import get_logger
+from backend.workflows.agents.retrieval_diagnostics import (
+    graph_edges,
+    graph_resolution,
+    observe_retrieval,
+    vector_response,
+)
 
 logger = get_logger(WORKFLOW_LOGGING)
 
@@ -95,6 +101,14 @@ class RetrievalStoreAccess:
                 "Optimized retrieval has no vector store.",
                 component=component,
             )
+            observe_retrieval(
+                "vector_response",
+                lambda: {
+                    "availability": "unavailable",
+                    "component": component,
+                    "reason": "missing_vector_store",
+                },
+            )
             return SimpleNamespace(ids=[], similarities=[])
 
         filters = (
@@ -110,9 +124,29 @@ class RetrievalStoreAccess:
             filters=filters,
         )
 
+        def query_store(query, requested_type):
+            result = self.vector_store.query(query)
+            vector_response(
+                result,
+                component=component,
+                backend=type(self.vector_store).__name__,
+                requested_type=requested_type,
+                store=self.vector_store,
+            )
+            return result
+
         try:
-            return self.vector_store.query(query)
+            return query_store(query, node_kind)
         except Exception:
+            observe_retrieval(
+                "vector_response",
+                lambda: {
+                    "availability": "unavailable",
+                    "component": component,
+                    "reason": "query_failed",
+                    "requested_type": node_kind,
+                },
+            )
             if not filters:
                 self.health_report.record(
                     "vector_query_failed",
@@ -122,7 +156,7 @@ class RetrievalStoreAccess:
                 )
                 raise
 
-            logger.warning(fallback_message, exc_info=True)
+            logger.warning(fallback_message)
             self.health_report.record(
                 "vector_filter_fallback",
                 fallback_message,
@@ -133,7 +167,7 @@ class RetrievalStoreAccess:
                 query_embedding=query_embedding, similarity_top_k=top_k
             )
             try:
-                return self.vector_store.query(fallback_query)
+                return query_store(fallback_query, None)
             except Exception:
                 self.health_report.record(
                     "vector_query_failed",
@@ -154,6 +188,14 @@ class RetrievalStoreAccess:
         fallback_message: str,
     ) -> list[tuple[Any, Any, Any]]:
         if not nodes:
+            observe_retrieval(
+                "graph_edges",
+                lambda: {
+                    "component": component,
+                    "operation": "relation_map",
+                    "outcome": "no_seeds",
+                },
+            )
             return []
         if self.graph_store is None:
             self.health_report.record(
@@ -161,10 +203,19 @@ class RetrievalStoreAccess:
                 "Optimized retrieval has no graph store.",
                 component=component,
             )
+            observe_retrieval(
+                "graph_edges",
+                lambda: {
+                    "availability": "unavailable",
+                    "component": component,
+                    "operation": "relation_map",
+                    "reason": "missing_graph_store",
+                },
+            )
             return []
 
         try:
-            return list(
+            returned = list(
                 self.graph_store.get_rel_map(
                     nodes,
                     depth=depth,
@@ -172,8 +223,24 @@ class RetrievalStoreAccess:
                     ignore_rels=list(ignore_rels),
                 )
             )
+            graph_edges(
+                nodes,
+                returned,
+                component=component,
+                operation="relation_map",
+            )
+            return returned
         except Exception:
-            logger.warning(fallback_message, exc_info=True)
+            observe_retrieval(
+                "graph_edges",
+                lambda: {
+                    "availability": "unavailable",
+                    "component": component,
+                    "operation": "relation_map",
+                    "reason": "lookup_failed",
+                },
+            )
+            logger.warning(fallback_message)
             self.health_report.record(
                 "graph_relation_map_fallback",
                 fallback_message,
@@ -201,16 +268,34 @@ class RetrievalStoreAccess:
                 "Optimized retrieval has no graph store.",
                 component=component,
             )
+            observe_retrieval(
+                "graph_edges",
+                lambda: {
+                    "availability": "unavailable",
+                    "component": component,
+                    "operation": "triplets",
+                    "reason": "missing_graph_store",
+                },
+            )
             return []
 
         try:
-            return list(
+            returned = list(
                 self.graph_store.get_triplets(ids=ids, relation_names=relation_names)
             )
+            graph_edges(ids or [], returned, component=component, operation="triplets")
+            return returned
         except Exception:
-            logger.warning(
-                f"{component.capitalize()} graph triplet lookup failed.", exc_info=True
+            observe_retrieval(
+                "graph_edges",
+                lambda: {
+                    "availability": "unavailable",
+                    "component": component,
+                    "operation": "triplets",
+                    "reason": "lookup_failed",
+                },
             )
+            logger.warning(f"{component.capitalize()} graph triplet lookup failed.")
             self.health_report.record(
                 "graph_triplet_lookup_failed",
                 "Graph triplet lookup failed.",
@@ -235,9 +320,7 @@ class RetrievalStoreAccess:
         try:
             nodes = list(self.graph_store.get())
         except Exception:
-            logger.warning(
-                f"{component.capitalize()} concept enumeration failed.", exc_info=True
-            )
+            logger.warning(f"{component.capitalize()} concept enumeration failed.")
             self.health_report.record(
                 "concept_enumeration_failed",
                 "Graph concept enumeration failed.",
@@ -255,7 +338,9 @@ class RetrievalStoreAccess:
 
     def graph_node(self, node_id: str, *, component: str) -> Any | None:
         if node_id in self._concept_by_id:
-            return self._concept_by_id[node_id]
+            node = self._concept_by_id[node_id]
+            graph_resolution([node_id], [node], component=component, origin="cache")
+            return node
         if self.graph_store is None:
             self.health_report.record(
                 "missing_graph_store",
@@ -267,9 +352,17 @@ class RetrievalStoreAccess:
         try:
             nodes = list(self.graph_store.get(ids=[node_id]))
         except Exception:
+            observe_retrieval(
+                "graph_resolution",
+                lambda: {
+                    "availability": "unavailable",
+                    "component": component,
+                    "requested_ids": [node_id],
+                    "reason": "lookup_failed",
+                },
+            )
             logger.warning(
-                f"{component.capitalize()} graph node lookup failed for {node_id}.",
-                exc_info=True,
+                "Graph node lookup failed.",
             )
             self.health_report.record(
                 "graph_node_lookup_failed",
@@ -278,6 +371,7 @@ class RetrievalStoreAccess:
                 details={"node_id": node_id},
             )
             return None
+        graph_resolution([node_id], nodes, component=component)
 
         node = nodes[0] if nodes else None
         if node is not None and self.is_concept_node(node):

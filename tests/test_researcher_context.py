@@ -374,8 +374,6 @@ def test_scripted_medusa_adequate_local_stays_local():
 def test_original_missing_topic_policy_stops_before_tool_or_web():
     from unittest.mock import patch
 
-    from backend.utils.chat_errors import AIResponseInvalid
-
     case = DEVELOPMENT_CASES[0]
     workflow, graph, state, _, researcher_messages, web_topics = _compiled_medusa_graph(
         case, invalid_args=True
@@ -383,8 +381,9 @@ def test_original_missing_topic_policy_stops_before_tool_or_web():
     with patch(
         "socket.socket.connect", side_effect=AssertionError("network forbidden")
     ):
-        with pytest.raises(AIResponseInvalid):
-            asyncio.run(graph.ainvoke(state))
+        result = asyncio.run(graph.ainvoke(state))
+    assert result["retrieval_status"] == "invalid_model_output"
+    assert result["next_step"] == "__end__"
     workflow.call_tools.assert_not_awaited()
     assert not researcher_messages and not web_topics
 

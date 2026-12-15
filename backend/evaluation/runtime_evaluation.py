@@ -9,7 +9,6 @@ import re
 import statistics
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from itertools import combinations
 from pathlib import Path
 from typing import Any, Literal
@@ -29,6 +28,9 @@ from backend.utils.chat_limits import (
     EvaluationBudgetExceeded,
     EvaluationBudgetUnavailable,
     current_evaluation_budget,
+)
+from backend.utils.chat_limits import (
+    observed_token_count as _observed_token_count,
 )
 from backend.workflows.presentation import GraphPayload, GraphToolResult
 
@@ -256,6 +258,14 @@ class RuntimeScenario(StrictModel):
         return self
 
 
+class WebFixtureResult(StrictModel):
+    """Identifies a versioned fixture and its complete observed result body."""
+
+    version: str = Field(min_length=1)
+    fixture_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    body_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class EvidenceObservation(StrictModel):
     evidence_id: str
     kind: Literal["local_chunk", "local_relation", "web_result", "tool_output"]
@@ -265,6 +275,9 @@ class EvidenceObservation(StrictModel):
     title: str = ""
     source_path: str = ""
     excerpt: str = ""
+    fixture_result: WebFixtureResult | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class FaithfulnessClaim(StrictModel):
@@ -304,6 +317,7 @@ class ProviderObservation(StrictModel):
     configured_model: str = ""
     run_id: str = ""
     node: str = ""
+    role: str = Field(default="", exclude_if=lambda value: not value)
     provider: str = ""
     model: str = ""
     status: str = "success"
@@ -372,12 +386,6 @@ class RuntimeUsage(StrictModel):
     @classmethod
     def normalize_usage_value(cls, value: Any) -> int | None:
         return _observed_token_count(value)
-
-
-def _observed_token_count(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return None
-    return value
 
 
 def _aggregate_event_usage(
@@ -490,7 +498,7 @@ class RuntimeRecord(StrictModel):
     scenario_version: int
     run_id: str
     repetition: int = 1
-    source_mode: Literal["offline_trace", "controlled_live"]
+    source_mode: Literal["offline_trace", "controlled_live", "scripted"]
     trace_id: str | None = None
     trace_status: str = "unknown"
     input: ScenarioInput
@@ -516,6 +524,22 @@ class RuntimeRecord(StrictModel):
     terminated: bool = False
     usage: RuntimeUsage = Field(default_factory=RuntimeUsage)
     provenance: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def preserve_explicit_population(cls, value: Any) -> Any:
+        if not isinstance(value, dict) or "evidence_population" not in value:
+            return value
+        payload = value.copy()
+        population = payload.pop("evidence_population")
+        provenance = payload.get("provenance", {})
+        if (
+            not isinstance(provenance, dict)
+            or provenance.get("evidence_population", population) != population
+        ):
+            raise ValueError("conflicting evidence population")
+        payload["provenance"] = {**provenance, "evidence_population": population}
+        return payload
 
     @field_validator("schema_version", mode="before")
     @classmethod
@@ -559,7 +583,7 @@ class RuntimeCaseResult(StrictModel):
     scenario_version: int
     run_id: str
     repetition: int
-    source_mode: Literal["offline_trace", "controlled_live"]
+    source_mode: Literal["offline_trace", "controlled_live", "scripted"]
     trace_id: str | None = None
     passed: bool
     checks: list[CheckResult]
@@ -574,6 +598,12 @@ class SemanticJudgeResult(StrictModel):
     repetition: int
     dimension: str
     rubric_version: str = JUDGE_RUBRIC_VERSION
+    source_observation_sha256: str | None = None
+    delivery_sha256: str | None = None
+    admitted_evidence_sha256: str | None = None
+    judge_evidence_sha256: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     framework: str = "openevals"
     judge_provider: str
     judge_model: str
@@ -1450,32 +1480,23 @@ def write_runtime_artifacts(
     results: list[RuntimeCaseResult],
     *,
     source: str,
-    framework_results: list[dict[str, Any]] | None = None,
     judge_results: list[SemanticJudgeResult] | None = None,
     judge_provider_calls: int = 0,
-) -> dict[str, Any]:
-    """Writes inspectable JSONL detail plus concise JSON and Markdown summaries."""
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Writes canonical results and returns summary and manifest metadata."""
     output_dir.mkdir(parents=True, exist_ok=True)
     summary = summarize_runtime_results(records, results)
-    created_at = datetime.now(UTC).isoformat()
     _write_jsonl(output_dir / "runtime_records.jsonl", records)
     _write_jsonl(output_dir / "case_results.jsonl", results)
-    if framework_results is not None:
-        (output_dir / "framework_results.json").write_text(
-            json.dumps(framework_results, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
     if judge_results is not None:
         _write_jsonl(output_dir / "judge_results.jsonl", judge_results)
     (output_dir / "summary.json").write_text(
         json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    manifest = {
+    metadata = {
         "schema_version": SCHEMA_VERSION,
-        "created_at": created_at,
         "source": source,
         "record_count": len(records),
-        "framework": "agentevals" if framework_results is not None else "none",
         "judge_enabled": judge_results is not None,
         "judge_provider_calls": judge_provider_calls,
         "judge_result_count": len(judge_results or []),
@@ -1515,31 +1536,32 @@ def write_runtime_artifacts(
             }
         ),
     }
-    (output_dir / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    if judge_results is not None:
+        for name in ("runtime_records", "judge_results"):
+            metadata[f"{name}_sha256"] = hashlib.sha256(
+                (output_dir / f"{name}.jsonl").read_bytes()
+            ).hexdigest()
     (output_dir / "summary.md").write_text(
         _summary_markdown(
             summary,
             results,
-            framework_results,
             judge_results,
             judge_provider_calls,
         ),
         encoding="utf-8",
     )
-    return summary
+    return summary, metadata
 
 
 def evaluate_with_agentevals(
     scenario: RuntimeScenario, record: RuntimeRecord
 ) -> dict[str, Any]:
-    """Runs AgentEvals strict graph matching as an optional non-gating cross-check."""
+    """Runs the non-gating trajectory control for the WP1A archive experiment."""
     try:
         from agentevals.graph_trajectory.strict import graph_trajectory_strict_match
     except ImportError as exc:
         raise RuntimeError(
-            "AgentEvals is optional; install the evaluation dependency group first"
+            "AgentEvals requires the WP1A experiment environment"
         ) from exc
 
     allowed = scenario.expectations.allowed_worker_sequences
@@ -1655,6 +1677,7 @@ def evaluate_with_openevals_judge(
     configured_output_token_limit: int | None = None,
     evaluator_factory: Any | None = None,
     strict_structured_output: bool = False,
+    verified_application_evidence: dict[str, Any] | None = None,
     structured_output_method: Literal[
         "function_calling", "json_schema", "json_mode"
     ] = "function_calling",
@@ -1672,6 +1695,11 @@ def evaluate_with_openevals_judge(
         )
 
     transport_metadata: dict[str, Any] = {}
+    evidence_ids = (
+        [verified_application_evidence["evidence_id"]]
+        if verified_application_evidence is not None
+        else record.evidence_ids
+    )
 
     def error(
         reason: str,
@@ -1704,7 +1732,7 @@ def evaluate_with_openevals_judge(
                 transport_metadata=transport_metadata,
                 normalized_untrusted=judge_provider == "openrouter",
             ),
-            evidence_ids=record.evidence_ids,
+            evidence_ids=evidence_ids,
         )
 
     required_worker = SEMANTIC_JUDGE_REQUIRED_FINAL_WORKERS[dimension]
@@ -1720,7 +1748,13 @@ def evaluate_with_openevals_judge(
             "final response is absent; judge call was not attempted", status="skipped"
         )
     if dimension == "claim_faithfulness":
-        if record.evidence_capture_status != "captured" or not record.bounded_evidence:
+        if verified_application_evidence is not None:
+            evidence = [verified_application_evidence]
+        elif record.evidence_capture_status == "captured" and record.bounded_evidence:
+            evidence = [
+                item.model_dump(mode="json") for item in record.bounded_evidence
+            ]
+        else:
             return error(
                 "bounded evidence is unavailable; judge call was not attempted",
                 status="skipped",
@@ -1741,10 +1775,7 @@ def evaluate_with_openevals_judge(
                         raw_assessment = evaluator(
                             request=record.input.user_message,
                             response=record.final_response,
-                            evidence=[
-                                item.model_dump(mode="json")
-                                for item in record.bounded_evidence
-                            ],
+                            evidence=evidence,
                         )
                     finally:
                         attempted = state["attempted"]
@@ -1783,10 +1814,7 @@ def evaluate_with_openevals_judge(
                                         {
                                             "request": record.input.user_message,
                                             "response": record.final_response,
-                                            "evidence": [
-                                                item.model_dump(mode="json")
-                                                for item in record.bounded_evidence
-                                            ],
+                                            "evidence": evidence,
                                         },
                                         ensure_ascii=False,
                                     )
@@ -1845,7 +1873,7 @@ def evaluate_with_openevals_judge(
                 transport_metadata=transport_metadata,
                 normalized_untrusted=judge_provider == "openrouter",
             ),
-            evidence_ids=record.evidence_ids,
+            evidence_ids=evidence_ids,
             supported_claims=supported,
             partial_claims=partial,
             unsupported_claims=unsupported,
@@ -2909,7 +2937,6 @@ def _write_jsonl(path: Path, models: list[BaseModel]) -> None:
 def _summary_markdown(
     summary: dict[str, Any],
     results: list[RuntimeCaseResult],
-    framework_results: list[dict[str, Any]] | None,
     judge_results: list[SemanticJudgeResult] | None,
     judge_provider_calls: int,
 ) -> str:
@@ -2970,22 +2997,6 @@ def _summary_markdown(
                 f"| {item.scenario_id} | {item.dimension} | {item.status} | "
                 f"{item.score if item.score is not None else 'n/a'} | {reason} |"
             )
-    if framework_results is not None:
-        lines.extend(
-            [
-                "",
-                "## Optional AgentEvals cross-check",
-                "",
-                "These strict trajectory results are inspectable but non-gating.",
-                "",
-                "| Scenario | Status |",
-                "| --- | --- |",
-            ]
-        )
-        lines.extend(
-            f"| `{item['scenario_id']}` | {item['status']} |"
-            for item in framework_results
-        )
     return "\n".join(lines) + "\n"
 
 

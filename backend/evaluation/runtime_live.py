@@ -8,13 +8,17 @@ import re
 import time
 import traceback
 import uuid
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager, suppress
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from backend.configs.constants import RECURSION_LIMIT
 from backend.configs.search import KnowledgeGraphSearchSettings
+from backend.evaluation.evaluation_reporting import content_sha256
 from backend.evaluation.runtime_evaluation import (
+    EvidenceObservation,
     FailureObservation,
     GraphObservation,
     ProviderObservation,
@@ -30,15 +34,16 @@ from backend.evaluation.runtime_evaluation import (
     _redact_mapping,
     _tool_evaluation_output,
 )
+from backend.utils.chat_errors import AIServiceCapacity, UserFacingChatError
 from backend.utils.chat_limits import (
     ChatTurnContext,
     EvaluationBudgetExceeded,
     EvaluationBudgetUnavailable,
+    bind_chat_turn,
     current_evaluation_budget,
     provider_status_code,
-    reset_current_chat_turn,
-    set_current_chat_turn,
 )
+from backend.utils.chat_tracing import without_automatic_tracing
 from backend.workflows.learner_reflex import ReflexLearnerWorkflow
 
 
@@ -65,28 +70,333 @@ def _disable_tavily_transport_retries(wrapper: ReflexLearnerWorkflow) -> None:
     session.post = partial(session.post, allow_redirects=False)
 
 
+def _openrouter_serving_route(body, roles):
+    route = body.get("provider")
+    only = route.get("only") if isinstance(route, dict) else None
+    if (
+        len(roles) == 1
+        and isinstance(only, list)
+        and len(only) == 1
+        and isinstance(only[0], str)
+        and only[0]
+        and route.get("allow_fallbacks") is False
+        and not body.get("models")
+        and not body.get("route")
+    ):
+        return {
+            "role": next(iter(roles)),
+            "requested_model": body.get("model"),
+            "requested_provider": only[0],
+            "require_parameters": route.get("require_parameters"),
+        }
+    return None
+
+
+_SSE_FRAME_END = re.compile(rb"(?>\r\n|\r|(?<!\r)\n){2}")
+_MAX_SERVING_FRAME_BYTES = 64 * 1024
+_SERVING_FIELDS = {
+    "model": "observed_model",
+    "provider": "observed_provider",
+    "system_fingerprint": "system_fingerprint",
+}
+
+
+class ProviderServingMismatch(UserFacingChatError, EvaluationBudgetUnavailable):
+    """A verifiable serving contradiction ended a guarded evaluation submit."""
+
+    reason = "provider_serving_mismatch"
+    user_message = "The evaluation stopped because the serving identity changed."
+
+
+class EvaluationTransferBlocked(UserFacingChatError, EvaluationBudgetUnavailable):
+    """Stop a guarded evaluation before an excluded value leaves the process."""
+
+    reason = "evaluation_transfer_blocked"
+    user_message = "The evaluation transfer policy blocked an outgoing request."
+
+
+class ProviderStreamCapacity(AIServiceCapacity):
+    """The upstream sent an explicit capacity error inside an HTTP 200 stream."""
+
+    status_code = 429
+
+
+def _configured_route_digest(route):
+    return content_sha256(
+        [
+            "openrouter",
+            route["requested_model"],
+            route["requested_provider"].casefold(),
+            route["require_parameters"],
+        ]
+    )
+
+
+def _wire_serving_fields(payload):
+    return {
+        key: value
+        for field, key in _SERVING_FIELDS.items()
+        if isinstance(value := payload.get(field), str) and value.strip()
+    }
+
+
+def _observe_openrouter_stream(
+    response, route, serving_by_id, attempt=None, verify=None, *, stop_on_capacity=False
+):
+    """Inspect bounded SSE frames while the SDK consumes its existing byte stream."""
+    # The SDK drops explicit upstream provider metadata during SSE decoding.
+    original_bytes = response.aiter_bytes
+    response_id = None
+    proof = {}
+    observed = dict.fromkeys(_SERVING_FIELDS.values())
+    proof_valid = True
+    discarding = False
+
+    def invalidate():
+        nonlocal proof_valid
+        proof_valid = False
+        # A response can lose identity proof while later frames still carry
+        # a positive contradiction before the next dispatch.
+        return verify is not None or stop_on_capacity
+
+    def finish():
+        if proof_valid and route and serving_by_id.get(response_id) is proof:
+            proof.update(route, **observed)
+            if attempt is not None:
+                attempt["response_id"] = response_id
+
+    def observe_frame(frame):
+        nonlocal response_id
+        data = b"\n".join(
+            line[5:].removeprefix(b" ")
+            for line in frame.removeprefix(b"\xef\xbb\xbf").splitlines()
+            if line.startswith(b"data:")
+        )
+        if not data:
+            return True
+        if data == b"[DONE]":
+            finish()
+            return False
+        try:
+            payload = json.loads(data)
+        except (ValueError, RecursionError):
+            return invalidate()
+        if isinstance(payload, dict):
+            if verify is not None:
+                verify(attempt, _wire_serving_fields(payload))
+            error = payload.get("error")
+            if (
+                stop_on_capacity
+                and isinstance(error, dict)
+                and error.get("code") == 429
+            ):
+                if attempt is not None:
+                    attempt["stream_error_code"] = 429
+                raise ProviderStreamCapacity()
+        if not proof_valid:
+            return True
+        candidate = payload.get("id") if isinstance(payload, dict) else None
+        if not isinstance(candidate, str) or not candidate:
+            return invalidate()
+        if response_id is None:
+            response_id = candidate
+            serving_by_id[candidate] = proof if candidate not in serving_by_id else None
+        elif candidate != response_id:
+            serving_by_id[candidate] = None
+            return invalidate()
+        for field, key in _SERVING_FIELDS.items():
+            value = payload.get(field)
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                return invalidate()
+            if not value.strip():
+                continue
+            if observed[key] not in (None, value):
+                return invalidate()
+            observed[key] = value
+        return True
+
+    def scan_frames(data):
+        nonlocal discarding
+        start = 0
+        for boundary in _SSE_FRAME_END.finditer(data):
+            # A trailing CR may be the first byte of a split CRLF.
+            if boundary.end() == len(data) and data.endswith(b"\r"):
+                break
+            end = boundary.start()
+            if discarding or end - start > _MAX_SERVING_FRAME_BYTES:
+                if not invalidate():
+                    return None
+                discarding = False
+            elif not observe_frame(data[start:end]):
+                return None
+            start = boundary.end()
+        if len(data) - start <= _MAX_SERVING_FRAME_BYTES:
+            return data[start:]
+        if not invalidate():
+            return None
+        discarding = True
+        # Retain only a possible suffix of a frame delimiter.
+        return data[-3:]
+
+    async def observed_bytes(chunk_size=None):
+        pending = b""
+        try:
+            async for chunk in original_bytes(chunk_size=chunk_size):
+                if pending is not None:
+                    pending = scan_frames(pending + chunk)
+                yield chunk
+            if pending is not None and not discarding and observe_frame(pending):
+                finish()
+        except (ProviderServingMismatch, ProviderStreamCapacity):
+            with suppress(Exception):
+                await response.aclose()
+            raise
+
+    response.aiter_bytes = observed_bytes
+
+
 @contextmanager
-def _capture_openrouter_wire_usage(wrapper: ReflexLearnerWorkflow):
-    """Observe JSON usage on evaluation clients without reading streaming bodies."""
-    hooks = []
+def _capture_openrouter_wire_usage(
+    wrapper: ReflexLearnerWorkflow,
+    *,
+    serving_by_id=None,
+    attempt_observations=None,
+    approved_serving=None,
+    fixed_route=False,
+    transfer_policy=None,
+):
+    """Capture JSON usage and, when requested, serving proof on evaluation clients."""
     seen = set()
     captured: dict[str, dict[str, Any] | None] = {}
 
-    async def after_response(response: Any) -> None:
-        # Streaming must remain streaming; normalized-only metadata stays unknown.
-        if "application/json" not in response.headers.get("content-type", "").lower():
+    request_rows = {}
+    stopped = False
+    transfer_blocked = False
+
+    def verify(attempt, observed):
+        nonlocal stopped
+        route = attempt["route"] if attempt else None
+        if not route or not 200 <= attempt["http_status"] < 300:
+            return
+        model, provider = (
+            route["requested_model"],
+            route["requested_provider"].casefold(),
+        )
+        prior = attempt.get("observed", {})
+        if (
+            prior.get("system_fingerprint") is not None
+            and observed.get("system_fingerprint") is not None
+            and prior["system_fingerprint"] != observed["system_fingerprint"]
+        ):
+            attempt["deployment_observation_conflict"] = True
+        observed = prior | observed
+        attempt["observed"] = observed
+        observed_model = observed.get("observed_model")
+        observed_provider = observed.get("observed_provider")
+        fingerprint = observed.get("system_fingerprint")
+        approved_sha = approved_serving.get(route["role"], {}).get("observed_sha256")
+        expected_deployment = approved_sha is not None and (
+            fixed_route or approved_sha != content_sha256([provider, model, None])
+        )
+        if (
+            (observed_model is not None and observed_model != model)
+            or (
+                observed_provider is not None
+                and observed_provider.casefold() != provider
+            )
+            or (
+                fingerprint is not None
+                and expected_deployment
+                and content_sha256([provider, model, fingerprint]) != approved_sha
+            )
+        ):
+            attempt["serving_contradiction"] = {
+                key: value[:256]
+                for key, value in observed.items()
+                if isinstance(value, str) and value
+            }
+            stopped = True
+            raise ProviderServingMismatch()
+
+    async def before_request(request, roles):
+        nonlocal transfer_blocked
+        if transfer_blocked:
+            raise EvaluationTransferBlocked()
+        if stopped:
+            raise ProviderServingMismatch()
+        if any(row.get("stream_error_code") == 429 for row in attempt_observations):
+            raise ProviderStreamCapacity()
+        row = {"route": None, "http_status": None}
+        attempt_observations.append(row)
+        try:
+            body = json.loads(request.content)
+            if isinstance(body, dict):
+                row["route"] = _openrouter_serving_route(body, roles)
+        except (TypeError, ValueError, AttributeError):
+            pass
+        route = row["route"]
+        if approved_serving is not None and (
+            not route
+            or request.method != "POST"
+            or str(request.url) != "https://openrouter.ai/api/v1/chat/completions"
+            or set(body["provider"]) - {"only", "allow_fallbacks", "require_parameters"}
+            or {"models", "route", "plugins"} & body.keys()
+            or _configured_route_digest(route)
+            != approved_serving.get(route["role"], {}).get("configured_sha256")
+        ):
+            row.update(route=None, configuration_rejected=True)
+            raise ProviderServingMismatch()
+        if transfer_policy is not None and transfer_policy.contains(body):
+            transfer_blocked = True
+            raise EvaluationTransferBlocked()
+        request_rows[id(request)] = row
+
+    async def after_response(response: Any, roles: set[str]) -> None:
+        attempt = (
+            request_rows.pop(id(response.request), None)
+            if attempt_observations is not None
+            else None
+        )
+        if attempt is not None:
+            attempt["http_status"] = response.status_code
+        content_type = response.headers.get("content-type", "").lower()
+        is_json = "application/json" in content_type
+        observe_sse = serving_by_id is not None and "text/event-stream" in content_type
+        if not is_json and not observe_sse:
             return
         try:
             request_body = json.loads(response.request.content)
-            if isinstance(request_body, dict) and request_body.get("stream") is True:
+            if not isinstance(request_body, dict):
+                return
+            if request_body.get("stream") is True and (
+                observe_sse or approved_serving is None
+            ):
+                if observe_sse:
+                    route = _openrouter_serving_route(request_body, roles)
+                    _observe_openrouter_stream(
+                        response,
+                        route,
+                        serving_by_id,
+                        attempt,
+                        verify if approved_serving is not None else None,
+                        stop_on_capacity=approved_serving is not None,
+                    )
+                return
+            if not is_json:
                 return
             await response.aread()
             payload = response.json()
+            if approved_serving is not None and isinstance(payload, dict):
+                verify(attempt, _wire_serving_fields(payload))
             if not isinstance(payload, dict) or not isinstance(payload.get("id"), str):
                 return
             request_id = payload["id"]
             if not request_id:
                 return
+            if attempt is not None:
+                attempt["response_id"] = request_id
             usage = payload.get("usage")
             value = {
                 key: usage[key]
@@ -101,49 +411,154 @@ def _capture_openrouter_wire_usage(wrapper: ReflexLearnerWorkflow):
             }
             # Duplicate response IDs cannot be matched safely, even with equal data.
             captured[request_id] = value if request_id not in captured else None
+            if serving_by_id is not None:
+                serving_by_id[request_id] = (
+                    None
+                    if request_id in serving_by_id
+                    else _openrouter_serving_route(request_body, roles)
+                )
+                if serving := serving_by_id[request_id]:
+                    serving.update(
+                        (key, payload.get(field))
+                        for field, key in _SERVING_FIELDS.items()
+                    )
+        except ProviderServingMismatch:
+            with suppress(Exception):
+                await response.aclose()
+            raise
         except Exception:
             # Diagnostics must never change request behavior or expose payloads.
             return
 
-    def visit(value: Any) -> None:
-        if value is None or id(value) in seen:
+    client_roles = {}
+
+    def remove_hook(entries, hook):
+        if hook in entries:
+            entries.remove(hook)
+
+    def visit(value: Any, role: str) -> None:
+        if value is None or (id(value), role) in seen:
             return
-        seen.add(id(value))
+        seen.add((id(value), role))
         sdk = getattr(value, "client", None)
         client = getattr(getattr(sdk, "sdk_configuration", None), "async_client", None)
         if client is not None and hasattr(client, "event_hooks"):
             entries = client.event_hooks["response"]
-            if id(entries) not in seen:
-                seen.add(id(entries))
-                entries.append(after_response)
-                hooks.append(entries)
+            if id(entries) not in client_roles:
+                client_roles[id(entries)] = set()
+                hook = partial(after_response, roles=client_roles[id(entries)])
+                cleanup.callback(remove_hook, entries, hook)
+                entries.append(hook)
+                if attempt_observations is not None:
+                    request_entries = client.event_hooks["request"]
+                    request_hook = partial(
+                        before_request, roles=client_roles[id(entries)]
+                    )
+                    cleanup.callback(remove_hook, request_entries, request_hook)
+                    request_entries.append(request_hook)
+            client_roles[id(entries)].add(role)
         for attr in ("bound", "steps", "steps__"):
             child = getattr(value, attr, None)
             if isinstance(child, dict):
                 for item in child.values():
-                    visit(item)
+                    visit(item, role)
             elif isinstance(child, (list, tuple)):
                 for item in child:
-                    visit(item)
+                    visit(item, role)
             elif child is not None:
-                visit(child)
+                visit(child, role)
 
-    workflow = getattr(wrapper, "_workflow", None)
-    for role in (
-        "orchestrator",
-        "retriever",
-        "researcher_with_tools",
-        "researcher_structured",
-        "analyst",
-        "mentor",
-        "visualizer",
-    ):
-        visit(getattr(workflow, role, None))
-    try:
+    with ExitStack() as cleanup:
+        workflow = getattr(wrapper, "_workflow", None)
+        for role in (
+            "orchestrator",
+            "retriever",
+            "researcher_with_tools",
+            "researcher_structured",
+            "analyst",
+            "mentor",
+            "visualizer",
+        ):
+            visit(getattr(workflow, role, None), role)
         yield captured
-    finally:
-        for entries in hooks:
-            entries.remove(after_response)
+
+
+def serving_attempt_rows(
+    attempts, serving_by_id, reservations, *, approved_serving=None, fixed_route=False
+):
+    """Project private transport observations, retaining gaps in reserved attempts."""
+    rows = []
+    for attempt in attempts:
+        route = attempt["route"] or {}
+        requested = route.get("requested_model")
+        provider = route.get("requested_provider")
+        contradiction = attempt.get("serving_contradiction")
+        serving = contradiction or serving_by_id.get(attempt.get("response_id")) or {}
+        if fixed_route and not contradiction:
+            serving = attempt.get("observed", serving)
+        actual = serving.get("observed_provider")
+        model = serving.get("observed_model")
+        fingerprint = serving.get("system_fingerprint")
+        fingerprint = fingerprint if isinstance(fingerprint, str) else None
+        verified = (
+            not contradiction
+            and isinstance(provider, str)
+            and isinstance(actual, str)
+            and provider.casefold() == actual.casefold()
+            and isinstance(model, str)
+            and model == requested
+            and isinstance(attempt["http_status"], int)
+            and 200 <= attempt["http_status"] < 300
+            and (fixed_route or serving.get("role") == route.get("role"))
+        )
+        observed_sha256 = (
+            content_sha256([actual.casefold(), model, fingerprint])
+            if verified
+            else None
+        )
+        approved = (approved_serving or {}).get(route.get("role"), {})
+        if (
+            not fixed_route
+            and approved
+            and (
+                fingerprint is None
+                or approved.get("observed_sha256")
+                == content_sha256([provider.casefold(), requested, None])
+            )
+        ):
+            observed_sha256 = None
+        observation = {
+            "role": route.get("role"),
+            "configured_sha256": _configured_route_digest(route) if route else None,
+            "observed_sha256": observed_sha256,
+            "http_status": attempt["http_status"],
+            "requested_model": requested,
+            "requested_upstream": provider,
+            "observed_model": model,
+            "observed_upstream": actual,
+            "system_fingerprint": fingerprint,
+        }
+        if contradiction:
+            observation["availability"] = "serving_contradiction"
+        elif attempt.get("configuration_rejected"):
+            observation["availability"] = "serving_configuration_unverified"
+        if "stream_error_code" in attempt:
+            observation["stream_error_code"] = attempt["stream_error_code"]
+        if fixed_route:
+            observation["require_parameters"] = route.get("require_parameters")
+            if attempt.get("deployment_observation_conflict"):
+                observation["availability"] = "serving_contradiction"
+        rows.append(observation)
+    rows.extend(
+        {
+            "role": None,
+            "configured_sha256": None,
+            "observed_sha256": None,
+            "availability": "reservation_without_observed_dispatch",
+        }
+        for _ in range(max(0, reservations - len(rows)))
+    )
+    return rows
 
 
 def _raise_capacity_stop(exc: BaseException) -> None:
@@ -246,26 +661,68 @@ async def run_controlled_live_scenario(
         turn_id=run_id,
     )
 
+    with (
+        without_automatic_tracing(),
+        bind_chat_turn(turn_context),
+        _evaluation_retry_guard(),
+        _capture_openrouter_wire_usage(wrapper) as wire_usage_by_id,
+    ):
+        return await record_live_events(
+            graph.astream_events(initial_state, config=config, version="v2"),
+            scenario,
+            wrapper,
+            turn_context,
+            run_id=run_id,
+            thread_id=thread_id,
+            checkpoint_ns=checkpoint_ns,
+            input_message_count=len(messages),
+            repetition=repetition,
+            wire_usage_by_id=wire_usage_by_id,
+            diagnostics_path=diagnostics_path,
+            settings=KnowledgeGraphSearchSettings(),
+            started=time.monotonic(),
+        )
+
+
+async def record_live_events(
+    events,
+    scenario: RuntimeScenario,
+    wrapper: ReflexLearnerWorkflow,
+    turn_context: ChatTurnContext,
+    *,
+    run_id: str,
+    thread_id: str,
+    checkpoint_ns: str,
+    input_message_count: int,
+    repetition: int,
+    wire_usage_by_id: dict,
+    settings: KnowledgeGraphSearchSettings,
+    started: float,
+    diagnostics_path: Path | None = None,
+    event_clock=time.monotonic,
+    serving_by_id: dict | None = None,
+    capture_web_result: Callable[
+        [str, ToolObservation, Any], EvidenceObservation | None
+    ]
+    | None = None,
+) -> RuntimeRecord:
+    """Convert a single graph event stream into the native runtime record."""
     agent_sequence: list[str] = []
     route_decisions: list[str] = []
     retrieval_statuses: list[str] = []
     tools_by_run_id: dict[str, ToolObservation] = {}
     raw_graph_output: Any = None
     providers: list[ProviderObservation] = []
+    serving_observations = {}
+    observed_serving_ids: set[str] = set()
     observed_wire_ids: set[str] = set()
     failures: list[FailureObservation] = []
     final_state: dict[str, Any] = {}
     trace_status = "success"
-    started = time.monotonic()
-    turn_token = set_current_chat_turn(turn_context)
-    retry_guard = _evaluation_retry_guard()
-    retry_guard.__enter__()
-    wire_guard = _capture_openrouter_wire_usage(wrapper)
-    wire_usage_by_id = wire_guard.__enter__()
+    invocations = {}
     try:
-        async for event in graph.astream_events(
-            initial_state, config=config, version="v2"
-        ):
+        async for event in events:
+            observed_at = event_clock()
             event_type = str(event.get("event") or "")
             name = str(event.get("name") or "")
             event_run_id = str(event.get("run_id") or "")
@@ -291,9 +748,27 @@ async def run_controlled_live_scenario(
                     "visualizer",
                 }
             ):
+                invocations.setdefault(
+                    event_run_id,
+                    {
+                        "kind": "agent",
+                        "name": node,
+                        "start_offset": observed_at - started,
+                        "end_offset": None,
+                        "outcome": "incomplete",
+                    },
+                )
                 if not agent_sequence or agent_sequence[-1] != node:
                     agent_sequence.append(node)
-            elif event_type == "on_chain_end" and name == node:
+            elif event_type in {"on_chain_end", "on_chain_error"} and name == node:
+                invocation = invocations.get(event_run_id)
+                if invocation and invocation["kind"] == "agent":
+                    invocation.update(
+                        end_offset=observed_at - started,
+                        outcome="completed"
+                        if event_type == "on_chain_end"
+                        else "failed",
+                    )
                 output = data.get("output")
                 if isinstance(output, dict):
                     if node == "orchestrator" and output.get("next_step"):
@@ -301,6 +776,16 @@ async def run_controlled_live_scenario(
                     if node == "retriever" and output.get("retrieval_status"):
                         retrieval_statuses.append(str(output["retrieval_status"]))
             elif event_type == "on_tool_start":
+                invocations.setdefault(
+                    event_run_id,
+                    {
+                        "kind": "tool",
+                        "name": name,
+                        "start_offset": observed_at - started,
+                        "end_offset": None,
+                        "outcome": "incomplete",
+                    },
+                )
                 arguments = (
                     _redact_mapping(data["input"])
                     if isinstance(data.get("input"), dict)
@@ -314,7 +799,25 @@ async def run_controlled_live_scenario(
                     status="running",
                 )
             elif event_type in {"on_tool_end", "on_tool_error"}:
+                invocation = invocations.get(event_run_id)
+                if invocation and invocation["kind"] == "tool":
+                    invocation.update(
+                        end_offset=observed_at - started,
+                        outcome="completed"
+                        if event_type == "on_tool_end"
+                        else "failed",
+                    )
                 observation = tools_by_run_id.get(event_run_id)
+                same_web_call = (
+                    capture_web_result is not None
+                    and event_type == "on_tool_end"
+                    and name == "deep_web_research"
+                    and bool(event_run_id)
+                    and observation is not None
+                    and observation.status == "running"
+                    and observation.name == name
+                    and observation.node == node == "researcher"
+                )
                 if observation is None:
                     observation = ToolObservation(
                         run_id=event_run_id,
@@ -326,12 +829,23 @@ async def run_controlled_live_scenario(
                     "success" if event_type == "on_tool_end" else "error"
                 )
                 output = _tool_evaluation_output(name, data.get("output"))
-                observation.evidence_ids = sorted(_find_evidence_ids(output))
-                observation.bounded_evidence = _bounded_evidence_from_tool_output(
-                    output,
-                    tool_name=name,
-                    arguments=observation.arguments,
+                captured = (
+                    capture_web_result(scenario.id, observation, output)
+                    if same_web_call
+                    else None
                 )
+                if captured is not None:
+                    observation.evidence_ids = [captured.evidence_id]
+                    observation.bounded_evidence = [captured]
+                else:
+                    observation.evidence_ids = sorted(_find_evidence_ids(output))
+                    observation.bounded_evidence = (
+                        []
+                        if same_web_call and output is None
+                        else _bounded_evidence_from_tool_output(
+                            output, tool_name=name, arguments=observation.arguments
+                        )
+                    )
                 if name == "get_subgraphs_to_visualize" and event_type == "on_tool_end":
                     raw_graph_output = output
                 if event_type == "on_tool_error":
@@ -363,7 +877,10 @@ async def run_controlled_live_scenario(
                 )
                 if isinstance(wire_usage, dict):
                     observed_wire_ids.add(response_id)
-                    response_metadata = {**response_metadata, "token_usage": wire_usage}
+                    response_metadata = {
+                        **response_metadata,
+                        "token_usage": wire_usage,
+                    }
                 configured_adapter = metadata.get("ls_provider")
                 observed_adapter = response_metadata.get("model_provider")
                 normalized_untrusted = (
@@ -399,6 +916,26 @@ async def run_controlled_live_scenario(
                     ),
                 )
                 providers.append(provider)
+                if serving_by_id is not None and isinstance(response_id, str):
+                    observed = serving_by_id.get(response_id)
+                    if observed and (
+                        observed["role"] == node
+                        or (
+                            node == "researcher"
+                            and observed["role"]
+                            in {"researcher_with_tools", "researcher_structured"}
+                            and name == observed["role"]
+                        )
+                    ):
+                        provider.role = observed["role"]
+                        # The SDK may omit the upstream provider from its normalized message.
+                        if not provider.provider and isinstance(
+                            observed["observed_provider"], str
+                        ):
+                            provider.provider = observed["observed_provider"]
+                        if response_id not in observed_serving_ids:
+                            serving_observations[provider.run_id] = observed
+                            observed_serving_ids.add(response_id)
                 if provider.stop_reason == "length":
                     failures.append(
                         FailureObservation(
@@ -431,11 +968,8 @@ async def run_controlled_live_scenario(
         trace_status = "error"
         code = _live_error_code(exc)
         failures.append(FailureObservation(code=code, node="workflow"))
-    finally:
-        wire_guard.__exit__(None, None, None)
-        retry_guard.__exit__(None, None, None)
-        reset_current_chat_turn(turn_token)
 
+    graph_terminal = event_clock() - started
     # A JSON response may be rejected by SDK validation before a model-end
     # callback exists. Preserve its uniquely identified wire fields separately.
     for response_id, wire_usage in wire_usage_by_id.items():
@@ -455,7 +989,7 @@ async def run_controlled_live_scenario(
         raw_graph_output, final_state.get("visual_artifacts")
     )
 
-    final_response = _live_final_response(final_state, len(messages))
+    final_response = _live_final_response(final_state, input_message_count)
     response_origin = "graph_message" if final_response else "unavailable"
     if (
         not final_response
@@ -486,11 +1020,10 @@ async def run_controlled_live_scenario(
     if sources_exhausted:
         failures.append(FailureObservation(code="sources_exhausted"))
 
-    settings = KnowledgeGraphSearchSettings()
     usage = _aggregate_event_usage(
         providers, attempted=turn_context.llm_provider_attempts
     )
-    usage.latency_seconds = time.monotonic() - started
+    usage.latency_seconds = graph_terminal
     usage.logical_llm_calls = turn_context.logical_llm_calls
     usage.provider_attempts = turn_context.llm_provider_attempts
     usage.retries = turn_context.retries_used
@@ -514,6 +1047,9 @@ async def run_controlled_live_scenario(
         for tool in tools
     )
     worker_sequence = [name for name in agent_sequence if name != "orchestrator"]
+    serving = _fixed_serving_provenance(
+        providers, serving_observations, turn_context.llm_provider_attempts
+    )
     return RuntimeRecord(
         scenario_id=scenario.id,
         scenario_version=scenario.version,
@@ -552,6 +1088,7 @@ async def run_controlled_live_scenario(
         ),
         usage=usage,
         provenance={
+            **({"serving": serving} if serving else {}),
             "response_origin": response_origin,
             "source_configuration_status": "verified",
             "thread_id": thread_id,
@@ -559,8 +1096,70 @@ async def run_controlled_live_scenario(
             "evaluation_run_id": run_id,
             "analyst_retrieval_mode": settings.analyst_retrieval_mode,
             "visualizer_retrieval_mode": settings.visualizer_retrieval_mode,
+            "graph_measurement": {
+                "boundary": "controlled_workflow",
+                "unit": "seconds",
+                "terminal_offset": graph_terminal,
+                "invocations": list(invocations.values()),
+                "first_useful_output": None,
+                "first_useful_output_reason": "presentation_not_exercised",
+            },
         },
     )
+
+
+def _fixed_serving_provenance(providers, observations, attempts):
+    """Accept one verified route and serving identity per role and accounted send."""
+    if (
+        not attempts
+        or len(observations) != attempts
+        or len({event.run_id for event in providers}) != attempts
+    ):
+        return None
+    configured, served = {}, {}
+    for event in providers:
+        wire = observations.get(event.run_id)
+        if not wire:
+            return None
+        requested = wire["requested_model"]
+        provider = wire["requested_provider"]
+        actual = wire["observed_provider"]
+        if (
+            not requested
+            or requested == "openrouter/free"
+            or provider.casefold() == "openrouter"
+            or requested != event.configured_model
+            or event.configured_provider != "openrouter"
+            or requested != wire["observed_model"]
+            or requested != event.model
+            or not isinstance(actual, str)
+            or actual.casefold() != provider.casefold()
+            or not event.provider
+            or actual.casefold() != event.provider.casefold()
+        ):
+            return None
+        route = [
+            event.configured_provider,
+            requested,
+            provider.casefold(),
+            wire["require_parameters"],
+        ]
+        fingerprint = wire["system_fingerprint"]
+        identity = [
+            actual.casefold(),
+            event.model,
+            fingerprint if isinstance(fingerprint, str) else None,
+        ]
+        if (
+            configured.setdefault(event.role, route) != route
+            or served.setdefault(event.role, identity) != identity
+        ):
+            return None
+    return {
+        "configured_sha256": content_sha256(configured),
+        "observed_sha256": content_sha256(served),
+        "fallback_disabled": True,
+    }
 
 
 def _diagnostic_text(value: Any) -> str:

@@ -14,6 +14,10 @@ from backend.workflows.agents.retrieval_access import (
     POSTPROCESSED_PASSAGE_KIND,
     RetrievalStoreAccess,
 )
+from backend.workflows.agents.retrieval_diagnostics import (
+    observe_retrieval,
+    retrieval_query,
+)
 from backend.workflows.agents.retrieval_evidence import graph_sources
 from backend.workflows.presentation import (
     GraphEdge,
@@ -114,7 +118,7 @@ class VisualizerRetrievalPipeline:
                     ],
                 )
             )
-        return GraphToolResult(
+        result = GraphToolResult(
             queries=list(queries),
             graph=GraphPayload(
                 artifact_id=str(uuid4()),
@@ -143,6 +147,18 @@ class VisualizerRetrievalPipeline:
                 ],
             ),
         )
+        observe_retrieval(
+            "visualizer_tool_graph",
+            lambda: {
+                "artifact_id": result.graph.artifact_id,
+                "node_count": len(result.graph.nodes),
+                "edge_count": len(result.graph.edges),
+                "edge_sources": {
+                    edge.id: edge.evidence_source_ids for edge in result.graph.edges
+                },
+            },
+        )
+        return result
 
     def _visualize_candidates(
         self, queries: list[str]
@@ -151,8 +167,8 @@ class VisualizerRetrievalPipeline:
             return [], []
 
         canonical_queries = [
-            query_text
-            for query in queries
+            (ordinal, query_text)
+            for ordinal, query in enumerate(queries, 1)
             if (query_text := self._canonical_query(query))
         ]
         multi_query_focus = len(canonical_queries) > 1
@@ -160,57 +176,144 @@ class VisualizerRetrievalPipeline:
         concept_candidates: dict[str, ConceptCandidate] = {}
         edge_candidates: dict[tuple[str, str, str], EdgeCandidate] = {}
 
-        for query_text in canonical_queries:
-            comparison_like_query = len(self._anchor_terms(query_text)) > 1
-            strict_synthetic_match = multi_query_focus
+        for ordinal, query_text in canonical_queries:
+            with retrieval_query(ordinal, query_text):
+                comparison_like_query = len(self._anchor_terms(query_text)) > 1
+                strict_synthetic_match = multi_query_focus
 
-            source_chunk_ids = self._retrieve_supporting_source_chunk_ids(query_text)
-            anchors = self._resolve_anchors(query_text)
-            if not anchors:
-                continue
-            source_chunk_ids = self._filter_source_chunks_for_anchors(
-                source_chunk_ids, anchors
-            )
-
-            mentioned = self._concepts_mentioned_by_chunks(source_chunk_ids, query_text)
-            for concept in [*anchors, *mentioned]:
-                self._merge_concept_candidate(
-                    concept_candidates, concept, query_text, concept.support_chunk_ids
+                source_chunk_ids = self._retrieve_supporting_source_chunk_ids(
+                    query_text
+                )
+                anchors = self._resolve_anchors(query_text)
+                observe_retrieval(
+                    "visualizer_anchors",
+                    lambda anchors=anchors: [anchor.node_id for anchor in anchors],
+                )
+                if not anchors:
+                    continue
+                source_chunk_ids = self._filter_source_chunks_for_anchors(
+                    source_chunk_ids, anchors
+                )
+                observe_retrieval(
+                    "visualizer_anchor_sources",
+                    lambda source_chunk_ids=source_chunk_ids: source_chunk_ids,
                 )
 
-            query_edges = self._semantic_edges_for_query(
-                query_text,
-                anchors,
-                mentioned,
-                source_chunk_ids,
-                concept_candidates,
-            )
-            for edge in query_edges:
-                self._merge_edge_candidate(edge_candidates, edge)
+                mentioned = self._concepts_mentioned_by_chunks(
+                    source_chunk_ids, query_text
+                )
+                for concept in [*anchors, *mentioned]:
+                    self._merge_concept_candidate(
+                        concept_candidates,
+                        concept,
+                        query_text,
+                        concept.support_chunk_ids,
+                    )
 
-            if (
-                self.settings.visualizer_allow_synthetic_edges
-                and not comparison_like_query
-            ):
-                synthetic_edges = self._synthetic_edges_for_query(
+                query_edges = self._semantic_edges_for_query(
                     query_text,
                     anchors,
                     mentioned,
                     source_chunk_ids,
                     concept_candidates,
-                    strict_query_match=strict_synthetic_match,
                 )
-                for edge in synthetic_edges:
+                for edge in query_edges:
                     self._merge_edge_candidate(edge_candidates, edge)
+
+                if (
+                    self.settings.visualizer_allow_synthetic_edges
+                    and not comparison_like_query
+                ):
+                    synthetic_edges = self._synthetic_edges_for_query(
+                        query_text,
+                        anchors,
+                        mentioned,
+                        source_chunk_ids,
+                        concept_candidates,
+                        strict_query_match=strict_synthetic_match,
+                    )
+                    for edge in synthetic_edges:
+                        self._merge_edge_candidate(edge_candidates, edge)
 
         if not concept_candidates:
             return [], []
 
         nodes, edges = self._shape_graph(concept_candidates, edge_candidates)
+        if self.settings.visualizer_source_linked_focus:
+            nodes, edges = self._focus_graph(
+                nodes, edges, [query for _, query in canonical_queries]
+            )
+        observe_retrieval(
+            "visualizer_shape",
+            lambda: {
+                "concept_candidates": len(concept_candidates),
+                "edge_candidates": len(edge_candidates),
+                "selected_nodes": len(nodes),
+                "selected_edges": len(edges),
+                "intermediate_outcomes": "unavailable",
+            },
+        )
         if len(nodes) < self.settings.visualizer_min_nodes and not edges:
             return [], []
 
         return nodes, edges
+
+    def _focus_graph(
+        self,
+        nodes: list[ConceptCandidate],
+        edges: list[EdgeCandidate],
+        queries: list[str],
+    ) -> tuple[list[ConceptCandidate], list[EdgeCandidate]]:
+        """Drop incidental branches when the named focus has sourced relations."""
+        adjacency: dict[str, set[str]] = {}
+        for edge in edges:
+            if not edge.synthetic and edge.evidence_chunk_ids:
+                adjacency.setdefault(edge.subject_id, set()).add(edge.object_id)
+                adjacency.setdefault(edge.object_id, set()).add(edge.subject_id)
+
+        anchors = [
+            (node.node_id, self._normalize_text(label))
+            for node in nodes
+            if node.is_anchor and node.support_chunk_ids and node.node_id in adjacency
+            for label in [node.label, *self._node_aliases(node.node)]
+        ]
+        focus: set[str] = set()
+        for query in queries:
+            # Leave lists and requests with unresolved sides to the existing selection.
+            if re.search(
+                r"[,/;&]|\b(?:and|or|with|between|against|compare)\b", query, re.I
+            ):
+                return nodes, edges
+            for raw_term in self._anchor_terms(query):
+                term = self._normalize_text(raw_term)
+                matches = [
+                    (len(label), node_id)
+                    for node_id, label in anchors
+                    if label and re.match(rf"{re.escape(label)}s?(?: |$)", term)
+                ]
+                if not matches:
+                    return nodes, edges
+                longest, _ = max(matches)
+                winners = {node_id for length, node_id in matches if length == longest}
+                if len(winners) != 1:
+                    return nodes, edges
+                focus.update(winners)
+
+        if not focus:
+            return nodes, edges
+        pending = list(focus)
+        while pending:
+            neighbors = adjacency[pending.pop()] - focus
+            focus.update(neighbors)
+            pending.extend(neighbors)
+        return (
+            [node for node in nodes if node.node_id in focus],
+            [
+                edge
+                for edge in edges
+                if edge.subject_id in focus and edge.object_id in focus
+            ],
+        )
 
     def _resolve_anchors(self, query: str) -> list[ConceptCandidate]:
         anchors: dict[str, ConceptCandidate] = {}
@@ -301,6 +404,13 @@ class VisualizerRetrievalPipeline:
         for node_id, similarity in zip(ids, similarities, strict=False):
             resolved = self._resolve_source_hit(str(node_id))
             if resolved is None:
+                observe_retrieval(
+                    "visualizer_source_hit",
+                    lambda node_id=node_id: {
+                        "id": node_id,
+                        "outcome": "unresolved_or_unusable",
+                    },
+                )
                 continue
             parent_id, node, matched_text = resolved
             metadata = getattr(node, "metadata", {}) or {}
@@ -310,6 +420,15 @@ class VisualizerRetrievalPipeline:
                 + self._source_query_boost(query, text, metadata)
             )
             scored_ids.append((parent_id, score))
+            observe_retrieval(
+                "visualizer_source_hit",
+                lambda node_id=node_id, parent_id=parent_id, score=score: {
+                    "id": node_id,
+                    "parent_chunk_id": parent_id,
+                    "expanded_score": score,
+                    "outcome": "resolved",
+                },
+            )
 
         return scored_ids
 

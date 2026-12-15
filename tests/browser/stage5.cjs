@@ -1,16 +1,81 @@
 // Run against the actual Reflex frontend and serve_stage1 with PRACTICE_GRAPH_FIXTURE.
 const assert = require('node:assert/strict');
-const {mkdir, writeFile} = require('node:fs/promises');
+const {mkdir, readFile, writeFile} = require('node:fs/promises');
 const {join} = require('node:path');
 const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
 const url = process.argv[2] || 'http://127.0.0.1:8301/';
 const evidence = process.env.PRACTICE_EVIDENCE;
+const taskRun = process.env.PRACTICE_TASK_RUN;
+
+async function armSubmitTiming(page) {
+  await page.evaluate(() => {
+    const input = document.querySelector('#chat-input');
+    const oldTurns = new Set([...document.querySelectorAll('.study-turn .user-message')].map(
+      element => element.id,
+    ));
+    let start;
+    const timing = window.practiceSubmitTiming = {
+      firstText: null, mapControl: null, terminal: null, graph: null, outcome: null,
+    };
+    const visible = element => {
+      if (!element?.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) return false;
+      const box = element.getBoundingClientRect();
+      return box.width > 0 && box.height > 0 && box.bottom > 0 && box.top < innerHeight;
+    };
+    const offsets = () => (performance.now() - start) / 1000;
+    const frame = () => {
+      if (window.practiceSubmitTiming !== timing || timing.terminal !== null || offsets() >= 15) return;
+      const turn = [...document.querySelectorAll('.study-turn')].find(
+        item => !oldTurns.has(item.querySelector('.user-message')?.id),
+      );
+      if (turn) {
+        // The next frame after layout is a paint opportunity, rather than a compositor timestamp.
+        const content = [...turn.querySelectorAll('.answer-body')].find(
+          item => visible(item) && item.textContent.trim(),
+        );
+        if (content && visible(content.closest('.assistant-message')) &&
+            content.closest('.assistant-message').querySelector('.answer-kind')?.textContent !== 'Response') {
+          timing.firstText ??= offsets();
+        }
+        if (visible(turn.querySelector('.map-result button'))) timing.mapControl ??= offsets();
+        const execution = turn.querySelector('.execution[data-outcome]');
+        if (document.querySelector('#chat-input')?.readOnly === false && execution) {
+          timing.terminal = offsets();
+          timing.outcome = execution.dataset.outcome;
+        }
+      }
+      if (timing.terminal === null) requestAnimationFrame(frame);
+    };
+    const submitted = event => {
+      if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+        input.removeEventListener('keydown', submitted);
+        start = performance.now();
+        window.practiceGraphPaint = () => { timing.graph ??= offsets(); };
+        requestAnimationFrame(frame);
+      }
+    };
+    input.addEventListener('keydown', submitted);
+  });
+}
 
 async function main() {
   const browser = await chromium.launch({args: ['--no-sandbox', '--renderer-process-limit=2']});
   try {
     const context = await browser.newContext({viewport: {width: 1440, height: 900}});
+    if (taskRun) {
+      await context.route('**/*', route => {
+        const host = new URL(route.request().url()).hostname;
+        return host === '127.0.0.1' ? route.continue() : route.abort();
+      });
+      await context.routeWebSocket('**/*', socket => {
+        if (new URL(socket.url()).hostname === '127.0.0.1') {
+          socket.connectToServer();
+        } else {
+          socket.close();
+        }
+      });
+    }
     const page = await context.newPage();
     page.setDefaultTimeout(15000);
     await page.addInitScript(() => {
@@ -36,9 +101,13 @@ async function main() {
     page.on('response', response => {
       if (response.status() >= 400 && /knowledge_graph|graph_(layout|camera)|practice\.css|\.woff2/.test(response.url())) failures.push(response.url());
     });
-    page.on('websocket', socket => socket.on('framesent', ({payload}) => {
-      if (String(payload).includes('app_state')) events.push(String(payload));
-    }));
+    let disconnects = 0;
+    page.on('websocket', socket => {
+      socket.on('close', () => disconnects++);
+      socket.on('framesent', ({payload}) => {
+        if (String(payload).includes('app_state')) events.push(String(payload));
+      });
+    });
     const graph = page.locator('.balanced-graph');
     const inspector = graph.locator('.concept-inspector');
     const workshop = page.getByRole('button', {name: 'Graph', exact: true});
@@ -69,10 +138,11 @@ async function main() {
       await trigger.press('Escape');
       await tooltip.waitFor({state: 'hidden'});
     };
-    const ask = async prompt => {
+    const ask = async (prompt, timed = false) => {
       const input = page.locator('#chat-input');
       await page.waitForFunction(() => !document.querySelector('#chat-input')?.readOnly);
       await input.fill(prompt);
+      if (timed) await armSubmitTiming(page);
       await input.press('Control+Enter');
     };
     const restore = async () => {
@@ -111,6 +181,72 @@ async function main() {
 
     await page.goto(url);
     await page.getByRole('heading', {name: 'Study your AI research notes.'}).waitFor();
+    if (taskRun) {
+      const run = JSON.parse(await readFile(join(taskRun, 'task_observations.json'), 'utf8'));
+      const episode = run.observations.filter(item => item.submission.task_id === 'explain-to-map');
+      assert.equal(episode.length, 3);
+      const measurements = [];
+      for (const item of episode) {
+        const prompt = item.submission.input.user_message;
+        const connected = disconnects;
+        try {
+          await ask(prompt, true);
+          if (item.artifact) {
+            await turnMap(page, prompt).click();
+            await graph.locator('.graph-canvas').waitFor({state: 'visible'});
+            assert.ok(events.some(event => event.includes(item.artifact.artifact_id)));
+            for (const concept of item.artifact.nodes) await node(concept.id).waitFor({state: 'visible'});
+            for (const edge of item.artifact.edges) {
+              await graph.locator(`[data-edge-hit="${edge.id}"]`).waitFor({state: 'visible'});
+            }
+            await page.evaluate(() => new Promise(resolve =>
+              requestAnimationFrame(() => requestAnimationFrame(() => {
+                window.practiceGraphPaint();
+                resolve();
+              })),
+            ));
+            await capture('wp3a-delivered-map');
+            await study.click();
+          }
+          if (item.response) {
+            await turn(page, prompt).getByText(item.response.content.split('\n')[0], {exact: false}).waitFor();
+          }
+          await page.waitForFunction(() => window.practiceSubmitTiming?.terminal != null);
+        } catch (error) {
+          const outcome = disconnects !== connected ? 'disconnect'
+            : error.name === 'TimeoutError' ? 'timeout' : 'failure';
+          if (evidence) await writeFile(join(evidence, 'wp3b-browser-failure.json'),
+            JSON.stringify({outcome, turn_id: item.submission.turn_id, measurements}, null, 2) + '\n');
+          throw error;
+        }
+        const timing = await page.evaluate(() => window.practiceSubmitTiming);
+        const firstUseful = [timing.firstText, timing.graph].filter(value => value !== null);
+        assert.ok(firstUseful.length);
+        assert.ok(timing.terminal !== null);
+        measurements.push({
+          turn_id: item.submission.turn_id,
+          outcome: timing.outcome,
+          first_useful_output: Math.min(...firstUseful),
+          final_delivery: Math.max(timing.terminal, timing.graph ?? 0),
+          map_control: timing.mapControl,
+          graph_usable: timing.graph,
+        });
+      }
+      assert.deepEqual(failures, []);
+      const proof = {
+        evidence_population: 'scripted_benchmark',
+        execution_boundary: 'reflex_browser_fixture',
+        task_id: 'explain-to-map',
+        opened_artifact_id: episode[1].artifact.artifact_id,
+        turn_ids: episode.map(item => item.submission.turn_id),
+        completed: true,
+        unit: 'seconds',
+        measurements,
+      };
+      if (evidence) await writeFile(join(evidence, 'wp3a-browser.json'), JSON.stringify(proof, null, 2) + '\n');
+      console.log(JSON.stringify(proof));
+      return;
+    }
     await page.locator('.welcome-diagram[data-draw]').waitFor();
     await ask('Visualize my knowledge about BERT');
     const firstMapResult = turn(page, 'Visualize my knowledge about BERT').locator('.map-result');

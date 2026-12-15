@@ -72,6 +72,19 @@ def build_extractive_summary(
     return compress_text(summary, max_chars)
 
 
+def workflow_history(messages: list[Message]) -> list[dict[str, str]]:
+    return [
+        {"role": message.role, "content": message.content}
+        for message in messages[-DEFAULT_RECENT_MESSAGE_LIMIT:]
+    ]
+
+
+def summarize_older_messages(messages: list[Message], prompt: str) -> str:
+    if not is_context_dependent_turn(prompt):
+        return ""
+    return build_extractive_summary(messages[:-DEFAULT_RECENT_MESSAGE_LIMIT])
+
+
 _MISSING = object()
 
 
@@ -168,10 +181,10 @@ class SessionMemoryStore:
                     "schema_version": SESSION_MEMORY_SCHEMA_VERSION,
                 }
             )
-        except Exception as e:
+        except Exception:
             if require_available:
                 raise
-            logger.warning(f"Session memory read failed: {e}")
+            logger.warning("Session memory read failed")
             return None
         if not doc or doc.get("schema_version") != SESSION_MEMORY_SCHEMA_VERSION:
             return None
@@ -231,8 +244,8 @@ class SessionMemoryStore:
         except DuplicateKeyError:
             # A concurrent Clear owns this retired session ID.
             return False
-        except Exception as e:
-            logger.warning(f"Session memory write failed: {e}")
+        except Exception:
+            logger.warning("Session memory write failed")
             return False
         return True
 
@@ -253,8 +266,8 @@ class SessionMemoryStore:
                 },
                 upsert=True,
             )
-        except Exception as e:
-            logger.warning(f"Session memory delete failed: {e}")
+        except Exception:
+            logger.warning("Session memory delete failed")
             return False
         return True
 

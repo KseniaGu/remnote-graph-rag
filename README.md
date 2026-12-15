@@ -8,9 +8,9 @@
 
 A learning and technical interview practice app for developers working with a personal [RemNote](https://www.remnote.com) knowledge base. It turns exported notes into searchable evidence and a concept graph, then supports explanations, web research, guided practice, and interactive graph exploration through chat.
 
-## [Try the live demo ↗](https://remnote-graph-rag-frontend-et6s3zquja-ew.a.run.app/)
+## [Live Demo](https://remnote-graph-rag-frontend-et6s3zquja-ew.a.run.app/) · [Evaluation Dashboard](https://kseniagu.github.io/remnote-graph-rag/)
 
-Start with a sample prompt, then explore a concept map and inspect its sources.
+Try a sample prompt in the live app or explore the evaluation evidence. GitHub Pages publication is pending. The [standalone HTML](reports/evaluation/evaluation-report.html) is available to download and open offline.
 
 ![Chat welcome screen](app/assets/welcome_screen.png)
 
@@ -29,7 +29,7 @@ flowchart LR
     G --> D
 ```
 
-Preparation runs ahead of serving; application startup loads prepared storage. Analyst retrieval defaults to `legacy_vector_context`; Visualizer retrieval uses `optimized`. The default stores combine local files, Redis, Pinecone, and MongoDB. See the [architecture and configuration](docs/project_overview.md) for decisions, active prompts, optional backends, and limitations. Knowledge searches use explicit named-topic or in-scope broad policies; broad mode does not guarantee that every retrieved result is relevant.
+Preparation runs ahead of serving; application startup loads prepared storage. Analyst retrieval defaults to `legacy_vector_context`; Visualizer retrieval uses `optimized`. The default stores combine local files, Redis, Pinecone, and MongoDB. See the [architecture and configuration](docs/project_overview.md) for decisions, active prompts, optional backends, and limitations. Knowledge searches use explicit named-topic or in-scope broad policies; broad mode does not guarantee that every retrieved result is relevant. The assistant asks for clarification when the router marks a request ambiguous and proposes an automatic lookup.
 
 
 <details>
@@ -59,6 +59,11 @@ uv run reflex run
 
 The frontend is typically available at `http://localhost:3000`, with the backend at `http://localhost:8000`.
 
+Chat metrics and sampled LangSmith diagnostics are off by default. The optional
+devcontainer `monitoring` profile provides local Prometheus and Grafana on
+`http://127.0.0.1:3002`. See the [chat observability runbook](docs/chat_observability.md)
+for setup, the dashboard and alert, and a synthetic smoke test.
+
 **Optional — run offline regression checks:**
 
 ```bash
@@ -72,12 +77,20 @@ For detailed setup instructions, service configuration, and available testing op
 
 ## Evaluation results
 
-The [evaluation overview](reports/evaluation/README.md) and [detailed system report](reports/evaluation/latest.md) describe historical August and October 2026 observations, not every later code revision. August recorded 6 / 12 imported-trace passes and 10 / 15 live passes. October recorded 10 / 12 completed live passes, two failures, and three interrupted executions out of 15 planned. These are deterministic contract results, not answer-quality scores. October judge quality is unavailable after one HTTP 429; three other eligible assessments were unstarted.
+Versioned retrieval benchmarks and learner episodes measure evidence quality,
+agent behavior and delivery. Registered runs retain configuration and coverage
+for offline comparison. The evaluation work led to stricter routing, source
+permissions and evidence accounting after clipping. It also showed why higher
+retrieval recall or a faster median can be insufficient for promotion.
 
-The [separate optimization experiment](reports/evaluation/experiments/README.md) compares retrieval variants and does not supply system-evaluation scores.
+Explore the [standalone dashboard](reports/evaluation/evaluation-report.html)
+for component studies, application comparisons and case timelines. The
+[evaluation overview](reports/evaluation/README.md) summarizes the decisions and
+their evidence. The [runbook](docs/full_evaluation_report_runbook.md) covers
+replaying, comparing and regenerating results.
 
 | Documentation | Purpose |
 | --- | --- |
 | [Project overview](docs/project_overview.md) | Architecture, configuration and offline checks |
 | [Data pipeline runbook](docs/optimized_pipeline_runbook.md) | Preparing storage and starting the app |
-| [Evaluation evidence](reports/evaluation/README.md) | Latest results, history, methodology and publication instructions |
+| [Evaluation evidence](reports/evaluation/README.md) | Dashboard, historical results and methodology |

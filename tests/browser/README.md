@@ -138,3 +138,39 @@ Study interactions against the same test backend.
 ```bash
 node tests/browser/stage5.cjs http://127.0.0.1:8301/
 ```
+
+## Learner task map episode
+
+Use a completed scripted run from `scripts/evaluate.py tasks`, an installed
+Playwright and Chromium, and existing compiled Reflex assets pointing at
+`http://127.0.0.1:8300`. Set `PRACTICE_TASK_RUN` to the same run directory in the
+fixture and in Playwright. The fixture checks that the browser submits the
+expected recent history and that the prior response or artifact is in the same
+tab session before it delivers the next recorded response.
+
+```bash
+export PRACTICE_TASK_RUN=/path/to/scripted
+export PRACTICE_EVIDENCE=/path/to/private/browser-evidence
+export PYTHON_DOTENV_DISABLED=1 REFLEX_TELEMETRY_ENABLED=false LANGSMITH_TRACING=false
+export REFLEX_API_URL=http://127.0.0.1:8300 REFLEX_STATE_MANAGER_MODE=memory
+export CHAT_LIMITS_SHARED_QUOTAS_ENABLED=false CHAT_LIMITS_VISITOR_COOLDOWN_SECONDS=0.1
+PYTHONPATH="$PWD/tests/browser:$PWD" python -m granian --interface asgi \
+  --factory --host 127.0.0.1 --port 8300 serve_stage1:create_app
+```
+
+With the fixture backend running, serve the existing frontend and run the test
+from separate terminals with the browser settings above.
+
+```bash
+python -m http.server 8301 --bind 127.0.0.1 --directory .web/build/client
+node tests/browser/stage5.cjs http://127.0.0.1:8301/
+```
+
+The test opens the exact second-turn map from the Study timeline, verifies its
+nodes and edges are visible, and completes the map-dependent third turn. It
+saves the opened artifact ID and a screenshot when `PRACTICE_EVIDENCE` is set.
+The receipt includes per-turn seconds from the composer keystroke to visible
+answer content or a usable graph, and to final delivery. Animation frames
+provide a browser visibility proxy. The map interval includes the fixture
+opening the map and verifying visible graph content. Timeout, disconnect and
+assertion failure have separate outcomes in the failure receipt.

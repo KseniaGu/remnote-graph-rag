@@ -88,6 +88,24 @@ class OpenAISettings(BaseLLMSettings):
     base_url: str = ""
 
 
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+GROQ_MODEL = "openai/gpt-oss-20b"
+GROQ_CONTROL_PARAMS = {
+    ModelRoleType.orchestrator: (0.5, 2048),
+    ModelRoleType.retriever: (0.3, 512),
+}
+
+
+class GroqControlSettings(OpenAISettings):
+    """Explicit direct Groq binding for the two WP4 control roles."""
+
+    provider: LLMProviderType = LLMProviderType.groq
+    model_name: str = GROQ_MODEL
+    base_url: str = GROQ_BASE_URL
+    reasoning_effort: str = "low"
+    request_timeout: float = 120.0
+
+
 class OllamaSettings(BaseLLMSettings):
     """Configuration settings for Ollama models.
 
@@ -437,3 +455,22 @@ def get_model_settings() -> ModelSettings:
             f"Unknown LLM_PIPELINE '{pipeline}'. Must be one of: {list(_PIPELINES)}"
         )
     return _PIPELINES[pipeline]()
+
+
+def with_groq_control_roles(
+    reference: ModelSettings, api_key: SecretStr
+) -> ModelSettings:
+    """Select the joint Groq controls on an explicitly prepared reference composition."""
+    return reference.model_copy(
+        update={
+            role.name: GroqControlSettings(
+                _env_file=None,
+                role=role,
+                api_key=api_key,
+                top_p=top_p,
+                max_tokens=cap,
+                prompt_version=getattr(reference, role.name).prompt_version,
+            )
+            for role, (top_p, cap) in GROQ_CONTROL_PARAMS.items()
+        }
+    )

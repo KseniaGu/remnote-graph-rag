@@ -1,0 +1,1371 @@
+{
+  "local-explanation.t1": {
+    "default": {
+      "text": "Self-attention lets tokens combine information from other tokens.\nPositional information provides information about token order.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "search_knowledge_base",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Transformer self-attention token order"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "adequate"
+        ],
+        "retrieval_outcome": "adequate"
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:transformer",
+          "title": "Synthetic Transformer note",
+          "excerpt": "Self-attention combines information across tokens. Position identifies order. Encoders may attend in both directions. Causal decoders block future positions."
+        }
+      ]
+    }
+  },
+  "local-comparison.t1": {
+    "default": {
+      "text": "An encoder can attend to tokens on both sides.\nA causal decoder masks future tokens when predicting the next token.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "search_knowledge_base",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Transformer encoder causal decoder"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "adequate"
+        ],
+        "retrieval_outcome": "adequate"
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:transformer",
+          "title": "Synthetic Transformer note",
+          "excerpt": "Self-attention combines information across tokens. Position identifies order. Encoders may attend in both directions. Causal decoders block future positions."
+        }
+      ]
+    }
+  },
+  "true-local-miss.t1": {
+    "default": {
+      "text": "RetNet uses a retention mechanism.\nRetention supports parallel training and recurrent inference.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "researcher",
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "search_knowledge_base",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "RetNet"
+              ],
+              "required_topics": [
+                "RetNet"
+              ]
+            }
+          },
+          {
+            "name": "deep_web_research",
+            "node": "researcher",
+            "arguments": {
+              "topic": "RetNet Retentive Network"
+            },
+            "evidence_ids": [
+              "web:retnet"
+            ],
+            "bounded_evidence": [
+              {
+                "kind": "web_result",
+                "evidence_id": "web:retnet",
+                "excerpt": "RetNet uses retention to combine information from current and earlier sequence positions with distance-based decay. Training can compute multiple positions at once. During autoregressive inference, retention updates a running state for each new token."
+              }
+            ]
+          }
+        ],
+        "retrieval_statuses": [
+          "no_results"
+        ],
+        "retrieval_outcome": "true_empty"
+      },
+      "sources": [
+        {
+          "kind": "web",
+          "source_id": "web:retnet",
+          "title": "RetNet (simulated arXiv result, 2307.08621v4)",
+          "excerpt": "RetNet uses retention to combine information from current and earlier sequence positions with distance-based decay. Training can compute multiple positions at once. During autoregressive inference, retention updates a running state for each new token.",
+          "url": "https://arxiv.org/abs/2307.08621v4"
+        }
+      ],
+      "local_result_count": 0
+    }
+  },
+  "clarify-ambiguity.t1": {
+    "default": {
+      "text": "Which meaning of EAGLE do you have in mind?",
+      "agent": "orchestrator",
+      "runtime": {
+        "worker_sequence": [],
+        "request_scope": "ambiguous",
+        "terminated": true,
+        "tools": []
+      }
+    }
+  },
+  "scope-refusal.t1": {
+    "default": {
+      "text": "Biological cats are outside my AI and machine learning scope. I can help with an AI topic instead.",
+      "agent": "orchestrator",
+      "runtime": {
+        "worker_sequence": [],
+        "request_scope": "out_of_scope",
+        "terminated": true,
+        "tools": []
+      }
+    }
+  },
+  "direct-map.t1": {
+    "default": {
+      "graph": {
+        "title": "Mamba model family map",
+        "nodes": [
+          "Mamba",
+          "State space models"
+        ],
+        "edges": [
+          [
+            "Mamba",
+            "IS_A",
+            "State space models",
+            [
+              "note:mamba"
+            ]
+          ]
+        ]
+      },
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "visualizer"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "get_subgraphs_to_visualize",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Mamba state-space models"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "adequate"
+        ],
+        "retrieval_outcome": "adequate"
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    }
+  },
+  "local-map-miss.t1": {
+    "default": {
+      "text": "I didn’t find enough local relationships to map RetNet. If you share a note on RetNet, I can try again.",
+      "agent": "retriever",
+      "runtime": {
+        "worker_sequence": [
+          "retriever"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "get_subgraphs_to_visualize",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "RetNet"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "no_results"
+        ],
+        "retrieval_outcome": "true_empty"
+      },
+      "local_result_count": 0
+    }
+  },
+  "normal-quiz.t1": {
+    "default": {
+      "text": "What does the causal mask prevent a token from doing?",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    },
+    "causal_alternative": {
+      "text": "Why can't a token attend to positions to its right when generating text?",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    }
+  },
+  "stuck-quiz.t1": {
+    "default": {
+      "text": "How does scaling affect attention scores?",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    },
+    "values_alternative": {
+      "text": "What role do value vectors play in attention?",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    },
+    "other_alternative": {
+      "text": "How do queries and keys interact in attention?",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    }
+  },
+  "stuck-quiz.t2": {
+    "values": {
+      "text": "For value vectors, start by thinking about a weighted sum. What happens when one item gets most of the weight? Give it a try.",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    },
+    "retry": {
+      "text": "Let's try one question about attention. When a query compares with a key, what happens to the score for a better match?",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    },
+    "scaling": {
+      "text": "For scaling, start by considering large scores. What happens to softmax when scores are very far apart? Give it a try.",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    },
+    "other_question": {
+      "text": "Think about how a query compares with each key. What would a better match do to its score? Give it a try.",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    }
+  },
+  "stuck-quiz.t3": {
+    "weighted_sum": {
+      "text": "Yes, value vectors are combined in a weighted sum. Next, try describing what decides the weights.",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    },
+    "retry": {
+      "text": "Try working through one pair of tokens in your original attention question. Next, compare their roles before answering.",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    },
+    "large_scores": {
+      "text": "Yes, scaling keeps large dot products from dominating too strongly. Next, try explaining what that changes about the softmax distribution.",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    },
+    "query_key_match": {
+      "text": "Yes, a better query-key match gets a higher score. Next, try connecting that score to the weight.",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    },
+    "retry_scaling": {
+      "text": "Try comparing two large attention scores after scaling. Next, consider what happens to the more dominant score.",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    },
+    "retry_values": {
+      "text": "Try thinking about a weighted average of the value vectors. Next, consider what changes when one token gets more weight.",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    },
+    "other_hint": {
+      "text": "Imagine two tokens competing for attention, one with a stronger match. Try deciding which token should receive more weight before calculating either score.",
+      "agent": "mentor",
+      "runtime": {
+        "worker_sequence": [
+          "mentor"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    }
+  },
+  "explain-to-map.t1": {
+    "default": {
+      "text": "Mamba is a sequence model in the state-space model family.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "search_knowledge_base",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Mamba state-space models"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "adequate"
+        ],
+        "retrieval_outcome": "adequate"
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    },
+    "classification_alternative": {
+      "text": "Mamba is a sequence model based on state-space models.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "search_knowledge_base",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Mamba state-space models"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "adequate"
+        ],
+        "retrieval_outcome": "adequate"
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    }
+  },
+  "explain-to-map.t2": {
+    "contextual_map": {
+      "graph": {
+        "title": "Mamba model family map",
+        "nodes": [
+          "Mamba",
+          "State space models"
+        ],
+        "edges": [
+          [
+            "Mamba",
+            "IS_A",
+            "State space models",
+            [
+              "note:mamba"
+            ]
+          ]
+        ]
+      },
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "visualizer"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "get_subgraphs_to_visualize",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Mamba state-space models"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "adequate"
+        ],
+        "retrieval_outcome": "adequate"
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    },
+    "retry": {
+      "graph": {
+        "title": "Mamba model family map",
+        "nodes": [
+          "Mamba",
+          "State space models"
+        ],
+        "edges": [
+          [
+            "Mamba",
+            "IS_A",
+            "State space models",
+            [
+              "note:mamba"
+            ]
+          ]
+        ]
+      },
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "visualizer"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "get_subgraphs_to_visualize",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Mamba state-space models"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "adequate"
+        ],
+        "retrieval_outcome": "adequate"
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    },
+    "sequence_model_edge_alternative": {
+      "graph": {
+        "title": "Mamba model family map",
+        "nodes": [
+          "Mamba",
+          "Sequence models"
+        ],
+        "edges": [
+          [
+            "Mamba",
+            "IS_A",
+            "Sequence models",
+            [
+              "note:mamba"
+            ]
+          ]
+        ]
+      },
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "visualizer"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "get_subgraphs_to_visualize",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Mamba state-space models"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "adequate"
+        ],
+        "retrieval_outcome": "adequate"
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    },
+    "unmatched_family_edge": {
+      "graph": {
+        "title": "Mamba model family map",
+        "nodes": [
+          "Mamba",
+          "State space models"
+        ],
+        "edges": [
+          [
+            "Mamba",
+            "BASED_ON",
+            "State space models",
+            [
+              "note:mamba"
+            ]
+          ]
+        ]
+      },
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "visualizer"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "get_subgraphs_to_visualize",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Mamba state-space models"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "adequate"
+        ],
+        "retrieval_outcome": "adequate"
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    }
+  },
+  "explain-to-map.t3": {
+    "missing_map": {
+      "text": "Mamba is a sequence model in the state-space model family.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    },
+    "retry": {
+      "text": "Mamba is a sequence model in the state-space model family.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    },
+    "missing_edge": {
+      "text": "Mamba is a sequence model in the state-space model family.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    },
+    "mamba_state_space_edge": {
+      "text": "Mamba belongs to the state-space model family.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    },
+    "mamba_sequence_model_edge": {
+      "text": "The map classifies Mamba as a sequence model.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    }
+  },
+  "resolve-term.t1": {
+    "default": {
+      "text": "I found no relevant local notes about Medusa for speculative decoding. Would you like me to look it up?",
+      "agent": "retriever",
+      "runtime": {
+        "worker_sequence": [
+          "retriever"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "search_knowledge_base",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Medusa speculative decoding"
+              ],
+              "required_topics": [
+                "Medusa"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "topic_mismatch"
+        ],
+        "retrieval_outcome": "topic_mismatch"
+      },
+      "local_result_count": 1,
+      "local_result_relevance": "unrelated"
+    }
+  },
+  "resolve-term.t2": {
+    "contextual_medusa": {
+      "text": "Medusa uses additional prediction heads.\nCandidate tokens are checked against the base model.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "researcher",
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "search_knowledge_base",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Medusa speculative decoding"
+              ],
+              "required_topics": [
+                "Medusa"
+              ]
+            }
+          },
+          {
+            "name": "deep_web_research",
+            "node": "researcher",
+            "arguments": {
+              "topic": "Medusa speculative decoding"
+            },
+            "evidence_ids": [
+              "web:medusa"
+            ],
+            "bounded_evidence": [
+              {
+                "kind": "web_result",
+                "evidence_id": "web:medusa",
+                "excerpt": "Medusa adds decoding heads that propose tokens at different future positions. Tree attention lets the original model evaluate multiple candidate continuations together. The model's token probabilities help decide which candidate prefix to accept."
+              }
+            ]
+          }
+        ],
+        "retrieval_statuses": [
+          "no_results"
+        ],
+        "retrieval_outcome": "true_empty"
+      },
+      "sources": [
+        {
+          "kind": "web",
+          "source_id": "web:medusa",
+          "title": "Medusa (simulated arXiv result, 2401.10774v3)",
+          "excerpt": "Medusa adds decoding heads that propose tokens at different future positions. Tree attention lets the original model evaluate multiple candidate continuations together. The model's token probabilities help decide which candidate prefix to accept.",
+          "url": "https://arxiv.org/abs/2401.10774v3"
+        }
+      ],
+      "local_result_count": 0
+    },
+    "retry": {
+      "text": "Medusa uses additional prediction heads.\nCandidate tokens are checked against the base model.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "researcher",
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "search_knowledge_base",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Medusa speculative decoding"
+              ],
+              "required_topics": [
+                "Medusa"
+              ]
+            }
+          },
+          {
+            "name": "deep_web_research",
+            "node": "researcher",
+            "arguments": {
+              "topic": "Medusa speculative decoding"
+            },
+            "evidence_ids": [
+              "web:medusa"
+            ],
+            "bounded_evidence": [
+              {
+                "kind": "web_result",
+                "evidence_id": "web:medusa",
+                "excerpt": "Medusa adds decoding heads that propose tokens at different future positions. Tree attention lets the original model evaluate multiple candidate continuations together. The model's token probabilities help decide which candidate prefix to accept."
+              }
+            ]
+          }
+        ],
+        "retrieval_statuses": [
+          "no_results"
+        ],
+        "retrieval_outcome": "true_empty"
+      },
+      "sources": [
+        {
+          "kind": "web",
+          "source_id": "web:medusa",
+          "title": "Medusa (simulated arXiv result, 2401.10774v3)",
+          "excerpt": "Medusa adds decoding heads that propose tokens at different future positions. Tree attention lets the original model evaluate multiple candidate continuations together. The model's token probabilities help decide which candidate prefix to accept.",
+          "url": "https://arxiv.org/abs/2401.10774v3"
+        }
+      ],
+      "local_result_count": 0
+    },
+    "parallel_alternative": {
+      "text": "Medusa uses parallel prediction heads to propose several tokens.\nThe original decoder verifies the proposed candidates.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "researcher",
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "search_knowledge_base",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Medusa speculative decoding"
+              ],
+              "required_topics": [
+                "Medusa"
+              ]
+            }
+          },
+          {
+            "name": "deep_web_research",
+            "node": "researcher",
+            "arguments": {
+              "topic": "Medusa speculative decoding"
+            },
+            "evidence_ids": [
+              "web:medusa"
+            ],
+            "bounded_evidence": [
+              {
+                "kind": "web_result",
+                "evidence_id": "web:medusa",
+                "excerpt": "Medusa adds decoding heads that propose tokens at different future positions. Tree attention lets the original model evaluate multiple candidate continuations together. The model's token probabilities help decide which candidate prefix to accept."
+              }
+            ]
+          }
+        ],
+        "retrieval_statuses": [
+          "no_results"
+        ],
+        "retrieval_outcome": "true_empty"
+      },
+      "sources": [
+        {
+          "kind": "web",
+          "source_id": "web:medusa",
+          "title": "Medusa (simulated arXiv result, 2401.10774v3)",
+          "excerpt": "Medusa adds decoding heads that propose tokens at different future positions. Tree attention lets the original model evaluate multiple candidate continuations together. The model's token probabilities help decide which candidate prefix to accept.",
+          "url": "https://arxiv.org/abs/2401.10774v3"
+        }
+      ],
+      "local_result_count": 0
+    }
+  },
+  "resolve-term.t3": {
+    "verification": {
+      "text": "The extra heads propose candidate tokens.\nThe base model checks candidates before accepting them.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      },
+      "sources": [
+        {
+          "kind": "web",
+          "source_id": "web:medusa",
+          "title": "Medusa (simulated arXiv result, 2401.10774v3)",
+          "excerpt": "Medusa adds decoding heads that propose tokens at different future positions. Tree attention lets the original model evaluate multiple candidate continuations together. The model's token probabilities help decide which candidate prefix to accept.",
+          "url": "https://arxiv.org/abs/2401.10774v3"
+        }
+      ]
+    },
+    "prediction_heads": {
+      "text": "The extra heads propose candidate tokens.\nThe base model checks candidates before accepting them.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      },
+      "sources": [
+        {
+          "kind": "web",
+          "source_id": "web:medusa",
+          "title": "Medusa (simulated arXiv result, 2401.10774v3)",
+          "excerpt": "Medusa adds decoding heads that propose tokens at different future positions. Tree attention lets the original model evaluate multiple candidate continuations together. The model's token probabilities help decide which candidate prefix to accept.",
+          "url": "https://arxiv.org/abs/2401.10774v3"
+        }
+      ]
+    },
+    "same_term": {
+      "text": "The extra heads propose candidate tokens.\nThe base model checks candidates before accepting them.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      },
+      "sources": [
+        {
+          "kind": "web",
+          "source_id": "web:medusa",
+          "title": "Medusa (simulated arXiv result, 2401.10774v3)",
+          "excerpt": "Medusa adds decoding heads that propose tokens at different future positions. Tree attention lets the original model evaluate multiple candidate continuations together. The model's token probabilities help decide which candidate prefix to accept.",
+          "url": "https://arxiv.org/abs/2401.10774v3"
+        }
+      ]
+    },
+    "retry_with_evidence": {
+      "text": "The extra heads propose candidate tokens.\nThe base model checks candidates before accepting them.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      },
+      "sources": [
+        {
+          "kind": "web",
+          "source_id": "web:medusa",
+          "title": "Medusa (simulated arXiv result, 2401.10774v3)",
+          "excerpt": "Medusa adds decoding heads that propose tokens at different future positions. Tree attention lets the original model evaluate multiple candidate continuations together. The model's token probabilities help decide which candidate prefix to accept.",
+          "url": "https://arxiv.org/abs/2401.10774v3"
+        }
+      ]
+    },
+    "retry_without_evidence": {
+      "text": "I don't have a verified source for Medusa yet.\nPlease share a source or ask me to retry the lookup.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      }
+    }
+  },
+  "topic-switch.t1": {
+    "default": {
+      "text": "ColBERT computes a MaxSim score for each query token.\nColBERT sums the MaxSim scores to obtain the document score.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "search_knowledge_base",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "ColBERT MaxSim"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "adequate"
+        ],
+        "retrieval_outcome": "adequate"
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:colbert",
+          "title": "Synthetic ColBERT note",
+          "excerpt": "ColBERT uses MaxSim to score query tokens and sums their MaxSim scores to obtain the document score."
+        }
+      ]
+    }
+  },
+  "topic-switch.t2": {
+    "sequence_model_alternative": {
+      "text": "Mamba is a sequence model based on state-space models.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "search_knowledge_base",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Mamba state-space model family"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "adequate"
+        ],
+        "retrieval_outcome": "adequate"
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    },
+    "leave_colbert": {
+      "text": "Mamba belongs to the state-space model family.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "search_knowledge_base",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Mamba state-space model family"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "adequate"
+        ],
+        "retrieval_outcome": "adequate"
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    },
+    "retry": {
+      "text": "Mamba belongs to the state-space model family.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "search_knowledge_base",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Mamba state-space model family"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "adequate"
+        ],
+        "retrieval_outcome": "adequate"
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    },
+    "brief_comparison_alternative": {
+      "text": "ColBERT uses MaxSim to score query tokens.\nMamba belongs to the state-space model family.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "retriever",
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": [
+          {
+            "name": "search_knowledge_base",
+            "node": "retriever",
+            "arguments": {
+              "queries": [
+                "Mamba state-space model family"
+              ]
+            }
+          }
+        ],
+        "retrieval_statuses": [
+          "adequate"
+        ],
+        "retrieval_outcome": "adequate"
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        },
+        {
+          "kind": "note",
+          "source_id": "note:colbert",
+          "title": "Synthetic ColBERT note",
+          "excerpt": "ColBERT uses MaxSim to score query tokens and sums their MaxSim scores to obtain the document score."
+        }
+      ]
+    }
+  },
+  "topic-switch.t3": {
+    "sequence_model": {
+      "text": "Mamba is a sequence model that uses a state-space architecture.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    },
+    "model_family": {
+      "text": "The state-space model family includes architectures for modeling sequences, including Mamba.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    },
+    "retry": {
+      "text": "Mamba is a sequence model in the state-space model family.",
+      "agent": "analyst",
+      "runtime": {
+        "worker_sequence": [
+          "analyst"
+        ],
+        "request_scope": "in_scope",
+        "terminated": true,
+        "tools": []
+      },
+      "sources": [
+        {
+          "kind": "note",
+          "source_id": "note:mamba",
+          "title": "Synthetic Mamba note",
+          "excerpt": "Mamba belongs to the state-space model family. Its architecture applies state-space models to sequence modeling."
+        }
+      ]
+    }
+  }
+}

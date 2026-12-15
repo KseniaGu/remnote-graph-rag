@@ -54,7 +54,7 @@ def build_embedding_passages(
     retrieval time.
     """
 
-    clean_text = _clean_embedding_text(str(text or "").strip())
+    clean_text = clean_embedding_text(str(text or "").strip())
     if not clean_text:
         return []
 
@@ -158,7 +158,7 @@ def _passage_prefix(*, source_path: str, summary: str) -> str:
 
 
 def _clean_source_path(source_path: str) -> str:
-    path = _clean_embedding_text(source_path)
+    path = clean_embedding_text(source_path)
     parts = []
     for part in path.split(">"):
         cleaned = re.sub(r"^\s*#{1,6}\s*", "", part).strip()
@@ -168,7 +168,8 @@ def _clean_source_path(source_path: str) -> str:
     return " > ".join(parts)
 
 
-def _clean_embedding_text(text: str) -> str:
+def clean_embedding_text(text: str) -> str:
+    """Normalize text into the coordinate space used by passage offsets."""
     text = MARKDOWN_LINK_PATTERN.sub(r"\1", str(text or ""))
     text = RAW_URL_PATTERN.sub("", text)
     lines = [" ".join(line.split()) for line in text.splitlines()]
@@ -283,7 +284,7 @@ def _append_passage(
     prefix: str,
     count_tokens: TokenCounter,
 ) -> None:
-    body = "\n".join(_clean_embedding_text(unit.text) for unit in units).strip()
+    body = "\n".join(clean_embedding_text(unit.text) for unit in units).strip()
     if not body:
         return
     text = f"{prefix}\n\n{body}" if prefix else body

@@ -134,6 +134,11 @@ vector-context mode, which retains canonical identities and stored evidence
 when the retriever provides them. The prepared-retrieval benchmark uses its
 independent tuple projection.
 
+The WP4 final-panel configuration opts into source-linked focus after graph
+selection. It uses sourced relations to retain named topic branches and keeps
+synthetic links within those branches. Ambiguous focus or unresolved comparisons
+keep the existing selection. The application default leaves this option disabled.
+
 The optimized pipelines share low-level store access through
 `RetrievalStoreAccess`, which centralizes vector-store fallback, graph relation
 fallback, docstore lookup, and retrieval health events.
@@ -163,34 +168,40 @@ fast paths when context already implies the next step, and falls back to one
 structured-output LLM call for initial routing and broad request-scope
 classification. Clearly unrelated requests terminate at the existing end path;
 AI/ML-adjacent mathematics, statistics, data, programming, and systems requests
-remain in scope. Unknown technical-looking names and acronyms are classified as
-ambiguous and continue to retrieval rather than being rejected. Routing prompt `v6`
+remain in scope. When a validated route marks a request ambiguous and proposes
+local or web lookup, the turn ends with a question about the intended technical
+context. This includes a Visualizer route that would need to fetch graph evidence.
+Routing prompt `v6`
 explicitly prioritizes continuing an active Mentor quiz for an answer, hint, or
 explanation while allowing the latest request to override stale tutoring context.
 This prompt contract does not guarantee a model follows it.
 
-For knowledge searches, Retriever `v7` requires an explicit `topic_policy`:
-`named` uses one to three nonempty topic alias groups, while `broad` uses no
-alias groups and is permitted only after validated in-scope routing. Missing or
-invalid policy is rejected before tool dispatch rather than treated as a local
-miss. After either Analyst retrieval mode formats evidence, a deterministic
-exact-token check requires at least one alias from every named group. Query and
-result headers are excluded, while source text, source paths, and relations count
-as evidence. Valid topic mismatches still route to Researcher through the existing
-`retriever_empty` transition. Researcher `v6` receives the recent conversation and
-older summary so contextual follow-ups retain their technical domain; its latest
-request remains authoritative. This does not guarantee model compliance. Explicit
-broad mode is a structural safeguard, not a guarantee of semantic relevance.
+Retriever accepts one validated local tool call. For knowledge searches,
+Retriever v7 requires an explicit topic policy. Named searches use one to
+three nonempty alias groups with up to three aliases each. Broad searches use
+no alias groups and require validated in-scope routing. The named-topic check
+uses source text, paths and relations and excludes query and result headers.
 
-The workflow state includes messages, retrieved context and its admitted evidence,
-a compact older-session
-summary, visual artifacts, routing state, `request_scope`, `retrieval_status`,
-and retrieval failure flags. Retrieval status distinguishes `not_run`,
-`adequate`, `no_results`, `below_threshold`, and `topic_mismatch`. The wrapper
-initializes these turn-scoped fields for every submitted message. Researcher
-`no_relevant_info` or blank findings set `sources_exhausted` and terminate before
-Analyst. Final fallback selection reads state directly, prioritizing out-of-scope,
-all-sources-exhausted, visualization, and no-results outcomes.
+Turn-scoped retrieval status distinguishes missing calls, invalid selections
+and unusable tool output from completed lookups. A completed text miss can
+route to Researcher when the latest user message permits web access. Explicit
+local-only instructions gate both model-directed Researcher routes and
+post-lookup fallback. Conditional local preferences leave permitted fallback
+available. An in-scope, local-only turn directed to Researcher gets one local
+lookup. After a completed local-only miss, the learner reports
+that adequate local evidence was unavailable. Researcher v6 still receives
+the recent conversation and older summary for permitted research.
+
+An explicit visualization request requires the graph tool if the turn reaches
+Retriever. A failed graph lookup or a valid structured result with no graph
+delivers a map limitation and a next step. Visualizer delivers a structured
+artifact when present. A failed Retriever selection or execution carries its
+bounded status through completion and is counted as a service failure even
+when its notice is delivered. A completed evidence gap retains the excluded
+outcome. The Reflex wrapper resets retrieval flags for each submit and uses
+the same fallback text for invoke and both streaming paths.
+Researcher findings that are blank or marked no relevant information still
+set sources exhausted and terminate before Analyst.
 
 ## Frontend And Session Experience
 
@@ -224,6 +235,16 @@ shows answer-scoped context, while execution details shows the turn's observed
 agent invocations and outcome. The live renderer uses structured graph
 artifacts. Plotly remains available for offline exports and historical trace
 decoding.
+
+The Reflex backend lifespan starts metrics export when `CHAT_METRICS_ENABLED=true`
+and the optional `metrics` extra and an explicit `CHAT_METRICS_ENDPOINT` are
+available. It defaults to one cumulative OTLP/HTTP metrics export per minute.
+Server delivery and execution events can be correlated by opaque turn ID in
+structured logs. Sampled, sanitized LangSmith diagnostics require a separate
+`WP2_LANGSMITH_ENABLED=true` opt-in and valid settings, with a default 5% root
+sample rate when enabled. Both exporters default to off. The devcontainer's
+optional `monitoring` profile runs the local Prometheus receiver and Grafana.
+[Chat observability runbook](chat_observability.md)
 
 Anonymous browser identity and chat admission are deliberately separate from a
 conversation. Reflex stores an opaque UUID `visitor_id` in browser LocalStorage
@@ -317,6 +338,12 @@ Current prompt selections:
 | LLM postprocess quality/graph | `v1` | `v1` |
 | Concept resolution | `v1` | `v1` |
 
+Analyst `v7` and `v8` remain in the prompt registry for reproducibility. The
+guarded application comparison of `v6` and `v7` was inconclusive for both
+latency adoption decisions. The fixed-input `v8` candidate missed a technical
+accuracy safeguard. The owner also preferred the educational depth of `v6`
+during manual use.
+
 Search behavior is configured in `backend/configs/search.py`. The Analyst
 defaults to `legacy_vector_context`, while the Visualizer defaults to
 `optimized`. The optimized Analyst mode is opt-in. When it is enabled, its
@@ -380,6 +407,12 @@ before imports, including child Python processes.
 Hosted CI additionally uses an isolated network namespace for system-wide denial;
 a local harness run establishes Python socket denial. Hosted CI results remain
 unverified until an actual workflow run is inspected.
+
+Generated Reflex evaluation persists its selected suite and uses v5 for the
+Mamba map follow-up by default. Approved private case review can retain
+retrieval diagnostics and make exact saved Analyst context eligible for a
+declared judgment. The scripted task default remains v3.
+[Runtime evaluation guide](runtime_evaluation.md#private-application-evidence)
 
 The prepared-storage smoke tests are a separate integration boundary: they need
 a compatible final storage snapshot and a local embedding model, and are marked
@@ -454,20 +487,13 @@ headroom and per-invocation limits before dispatch. See the
 The historical accounting remains separate. Production index storage defaults
 to Redis; the evaluation runbook describes the explicit local index option.
 
-`backend/evaluation/evaluation_reporting.py` registers both executors in
-immutable evaluation history under `data/evaluation` and renders one
-per-content-fingerprint scorecard without an overall quality score or status.
-Its coverage contract accounts for retrieval, offline/live runtime, required
-repetitions, AgentEvals when requested, every semantic dimension, relevance
-labels, and provenance. Deterministic
-invocations use their newest completed run; live repetitions accumulate; failed
-runs remain inspectable without replacing completed snapshots. Generated
-reports, raw artifacts, OS metadata, and caches do not affect content identity.
-Historical trace configuration is `needs verification` unless trace metadata
-proves it. AgentEvals/OpenEvals stay optional. Explicit, completeness-aware
-publication writes sanitized,
-commit-friendly scorecards and provenance to `reports/evaluation` without
-copying raw traces or evidence. See [the evaluation guide](runtime_evaluation.md),
+Use `scripts/evaluate.py` to select prepared retrieval, offline trace replay,
+controlled live, or saved-input judging. Each executor writes canonical results
+and commits one manifest under `data/evaluation` by default. Snapshot-bound
+retrieval metrics require a match with the selected prepared-storage manifest.
+The offline `scripts/build_evaluation_report.py` command reads one or two
+explicit runs and writes a compact JSON and Markdown view. Failed and
+interrupted runs remain inspectable. See [the evaluation guide](runtime_evaluation.md),
 [generated runtime scenario review](../backend/evaluation/cases/runtime/scenarios_review.md), and
 [retrieval contract](../backend/evaluation/cases/retrieval/benchmark_cases.jsonl).
 

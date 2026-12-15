@@ -2,6 +2,7 @@ import asyncio
 import contextvars
 import threading
 import uuid
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -132,6 +133,9 @@ class ChatTurnContext:
     output_tokens: int = 0
     total_tokens: int = 0
     agents: set[str] = field(default_factory=set)
+    observe_serving: bool = False
+    observed_token_attempts: Counter[str] = field(default_factory=Counter)
+    observed_tokens: Counter[str] = field(default_factory=Counter)
 
 
 @dataclass
@@ -172,6 +176,13 @@ def set_current_chat_turn(context: ChatTurnContext | None) -> contextvars.Token:
 def reset_current_chat_turn(token: contextvars.Token) -> None:
     """Restores the context that preceded a turn binding."""
     _CURRENT_CHAT_TURN.reset(token)
+
+
+def observed_token_count(value: Any) -> int | None:
+    """Accept a provider token count only when the source supplies a valid integer."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
 
 
 def provider_status_code(exc: BaseException) -> int | None:
@@ -604,8 +615,11 @@ class ChatLimitService:
         context: ChatTurnContext | None,
         provider: LLMProviderType | str,
         role: str,
-    ) -> None:
-        """Reserves one LLM provider attempt before network I/O."""
+        *,
+        model_settings=None,
+        messages=None,
+    ):
+        """Reserve an attempt and return its dispatch binding when required."""
         evaluation_budget = current_evaluation_budget()
         if context is None:
             if evaluation_budget is not None:
@@ -643,12 +657,24 @@ class ChatLimitService:
                     attempt_count=count,
                     daily_limit=self.settings.ollama_attempts_per_day,
                 )
+        binding = None
         if evaluation_budget is not None:
-            evaluation_budget.reserve(
-                "llm", provider=provider_name, model=evaluation_budget.quota["model"]
+            reserve_application = getattr(
+                evaluation_budget, "reserve_application", None
             )
+            if reserve_application is not None:
+                binding = reserve_application(
+                    context, provider_name, role, model_settings, messages
+                )
+            else:
+                evaluation_budget.reserve(
+                    "llm",
+                    provider=provider_name,
+                    model=evaluation_budget.quota["model"],
+                )
         context.llm_provider_attempts += 1
         context.agents.add(role)
+        return binding
 
     def begin_tavily_search(self, context: ChatTurnContext | None) -> None:
         """Charges one logical Tavily search before its provider attempts."""
@@ -774,17 +800,6 @@ class ChatLimitService:
                 )
             finally:
                 await complete_on_cancel(asyncio.to_thread(self._release, admission))
-        logger.info(
-            "Chat turn completed",
-            turn_id=admission.context.turn_id,
-            status=status,
-            cache_hit=admission.context.cache_hit,
-            logical_llm_calls=admission.context.logical_llm_calls,
-            llm_provider_attempts=admission.context.llm_provider_attempts,
-            tavily_attempts=admission.context.tavily_attempts,
-            input_tokens=admission.context.input_tokens,
-            output_tokens=admission.context.output_tokens,
-        )
 
 
 @lru_cache(maxsize=1)

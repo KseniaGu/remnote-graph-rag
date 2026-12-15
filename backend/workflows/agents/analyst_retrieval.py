@@ -13,7 +13,13 @@ from backend.configs.constants import (
 )
 from backend.configs.models import RerankerSettings
 from backend.configs.search import KnowledgeGraphSearchSettings
+from backend.data_processing.embedding_passages import clean_embedding_text
+from backend.utils.evaluation_transfer import redact, redact_clipped
 from backend.utils.helpers import get_logger
+from backend.workflows.agents.analyst_passage_context import (
+    MIN_PASSAGE_EXCERPT_CHARS,
+    passage_excerpt,
+)
 from backend.workflows.agents.retrieval_access import (
     POSTPROCESSED_CHUNK_KIND,
     POSTPROCESSED_PASSAGE_KIND,
@@ -47,6 +53,8 @@ class SourceCandidate:
     mentioned_concepts: list[Any] = field(default_factory=list)
     vector_node_id: str | None = None
     matched_text: str | None = None
+    passage_char_start: int | None = None
+    passage_char_end: int | None = None
 
 
 @dataclass
@@ -182,7 +190,7 @@ class AnalystRetrievalPipeline:
         return {**observation, "effective_reranker_mode": effective}
 
     def observe_context(self, results: list[dict[str, Any]]) -> dict[str, Any]:
-        """Count items rendered by the existing formatter from retrieved results.
+        """Count retained source bodies and relations from retrieved results.
 
         This evaluation-only observation runs after retrieval; it makes no
         embedding, vector, graph, or reranker calls.
@@ -199,7 +207,7 @@ class AnalystRetrievalPipeline:
         source_id_by_chunk: dict[str, str] = {}
         emitted_source_ids: set[str] = set()
         blocks = []
-        source_count = relation_count = 0
+        relation_count = 0
         for index, (original_index, result) in enumerate(included):
             for source in result["sources"]:
                 if source.node_id not in source_id_by_chunk:
@@ -208,6 +216,7 @@ class AnalystRetrievalPipeline:
                     )
             remaining_results = max(1, len(included) - index)
             block_budget = max(0, remaining_chars // remaining_results)
+            previously_emitted = len(emitted_source_ids)
             block = self._format_query_result(
                 result["query"],
                 result["sources"],
@@ -218,19 +227,13 @@ class AnalystRetrievalPipeline:
                 emitted_source_ids=emitted_source_ids,
             )
             if block:
-                sources = sum(
-                    line.startswith("[SOURCE] ") for line in block.splitlines()
-                )
+                sources = len(emitted_source_ids) - previously_emitted
                 relations = sum(
                     line.startswith("[RELATION] ") for line in block.splitlines()
                 )
-                source_count += sources
                 relation_count += relations
                 counts_by_query[original_index] = sources + relations
                 blocks.append(block)
-                emitted_source_ids.update(
-                    source.node_id for source in result["sources"]
-                )
                 remaining_chars -= len(block) + 2
             if remaining_chars <= 0:
                 break
@@ -239,6 +242,7 @@ class AnalystRetrievalPipeline:
             if blocks
             else "No relevant information found."
         )
+        source_count = len(emitted_source_ids)
         return {
             "context_count": source_count + relation_count,
             "context_source_count": source_count,
@@ -293,9 +297,6 @@ class AnalystRetrievalPipeline:
                     spans.extend(block_spans)
                 formatted_blocks.append(block)
                 block_start += len(block) + 2
-                emitted_source_ids.update(
-                    source.node_id for source in result["sources"]
-                )
                 remaining_chars -= len(block) + 2
             if remaining_chars <= 0:
                 break
@@ -396,7 +397,7 @@ class AnalystRetrievalPipeline:
             resolved = self._resolve_source_hit(node_id)
             if resolved is None:
                 continue
-            parent_id, node, metadata, text, matched_text = resolved
+            parent_id, node, metadata, text, matched_text, (start, end) = resolved
 
             base_score = self._clip_score(similarity)
             score = self._score_source(
@@ -417,6 +418,8 @@ class AnalystRetrievalPipeline:
                     rank_score=score,
                     vector_node_id=node_id,
                     matched_text=matched_text,
+                    passage_char_start=start,
+                    passage_char_end=end,
                 )
             )
 
@@ -1098,29 +1101,44 @@ class AnalystRetrievalPipeline:
             source_id_by_chunk = {
                 source.node_id: f"S{idx}" for idx, source in enumerate(sources, start=1)
             }
-        emitted_source_ids = emitted_source_ids or set()
+        if emitted_source_ids is None:
+            emitted_source_ids = set()
         relation_source_by_chunk = {
             source.node_id: source for source in (relation_sources or sources)
         }
         lines = [f"QUERY: {query}"]
         line_start = len(lines[0]) + 1
+        source_body_starts: dict[str, int] = {}
 
         for source in sources:
             if source.node_id in emitted_source_ids:
                 continue
             source_id = source_id_by_chunk[source.node_id]
-            display_text = self._display_source_text(source)
-            source_text = self._format_source_payload(source, display_text)
             source_label = (
                 f"; Source: {source.metadata.source}" if source.metadata.source else ""
             )
             prefix = f"[SOURCE] [{source_id}] (Score: {source.score:.2f}; Chunk: {source.node_id}{source_label}) "
-            line = prefix + self._clean(source_text)
+            body_start = line_start + len(prefix)
+            display_text = self._display_source_text(source)
+            passage_payload = self._format_passage_payload(
+                source, display_text, char_budget - body_start
+            )
+            if passage_payload is None:
+                source_text = self._clean(
+                    self._format_source_payload(source, display_text)
+                )
+                line = prefix + source_text
+            else:
+                summary_prefix, source_text = passage_payload
+                line = prefix + summary_prefix + source_text
+                body_start += len(summary_prefix)
             lines.append(line)
-            if spans is not None:
+            if source_text.strip():
+                source_body_starts[source.node_id] = body_start
+            if spans is not None and source.node_id in source_body_starts:
                 spans.append(
                     EvidenceSpan(
-                        line_start + len(prefix),
+                        body_start,
                         line_start + len(line),
                         source=note_source(
                             source.metadata,
@@ -1142,10 +1160,12 @@ class AnalystRetrievalPipeline:
                 line_start += len(line) + 1
 
         for idx, relation in enumerate(relations, start=1):
+            # Fitting stops at the first overflow, so a retained relation
+            # follows every body in this block as well as earlier ones.
             evidence_ids = [
                 source_id_by_chunk[chunk_id]
                 for chunk_id in relation.evidence_chunk_ids
-                if chunk_id in source_id_by_chunk
+                if chunk_id in emitted_source_ids or chunk_id in source_body_starts
             ]
             evidence_label = ", ".join(evidence_ids)
             if evidence_label:
@@ -1193,17 +1213,57 @@ class AnalystRetrievalPipeline:
                 )
             line_start += len(line) + 1
 
-        return self._fit_lines(lines, char_budget, spans=spans)
+        block, retained_length = self._fit_lines(lines, char_budget, spans=spans)
+        emitted_source_ids.update(
+            chunk_id
+            for chunk_id, body_start in source_body_starts.items()
+            if body_start < retained_length
+        )
+        return block
 
     def _format_source_payload(self, source: SourceCandidate, display_text: str) -> str:
         truncated = len(display_text) > MAX_SOURCE_CHARS
-        source_text = self._truncate(display_text, MAX_SOURCE_CHARS)
+        source_text = redact_clipped(
+            display_text, self._truncate(display_text, MAX_SOURCE_CHARS)
+        )
+        return (
+            self._source_summary_prefix(source) + source_text
+            if truncated
+            else source_text
+        )
+
+    def _format_passage_payload(
+        self, source: SourceCandidate, display_text: str, remaining: int
+    ) -> tuple[str, str] | None:
+        start, end = source.passage_char_start, source.passage_char_end
+        if start is None or end is None or len(display_text) <= MAX_SOURCE_CHARS:
+            return None
+
+        summary_prefix = self._clean(self._source_summary_prefix(source))
+        limit = min(MAX_SOURCE_CHARS, remaining - len(summary_prefix))
+        if limit < MIN_PASSAGE_EXCERPT_CHARS:
+            return None
+
+        cleaned_parent = clean_embedding_text(source.text)
+        body = self._strip_redundant_source_prefix(cleaned_parent, source.metadata)
+        # Prefix stripping returns a suffix of the cleaned parent, so offsets only shift.
+        body_start = len(cleaned_parent) - len(body)
+        if (
+            len(body) <= MAX_SOURCE_CHARS
+            or not 0 <= start < end <= len(cleaned_parent)
+            or end <= body_start
+        ):
+            return None
+        excerpt = self._clean(
+            passage_excerpt(cleaned_parent, body_start, start, end, limit)
+        )
+        return (summary_prefix, excerpt) if excerpt.strip() else None
+
+    def _source_summary_prefix(self, source: SourceCandidate) -> str:
         summary = self._source_summary(source)
-        if truncated and summary:
-            return (
-                f"Summary: {self._truncate_to_length(summary, 240)} Text: {source_text}"
-            )
-        return source_text
+        if not summary:
+            return ""
+        return f"Summary: {redact_clipped(summary, self._truncate_to_length(summary, 240))} Text: "
 
     def _format_hidden_evidence_display(
         self,
@@ -1218,7 +1278,7 @@ class AnalystRetrievalPipeline:
             if summary:
                 return (
                     f"Evidence chunk: {chunk_id}; "
-                    f"Summary: {self._clean(self._truncate_to_length(summary, 180))}"
+                    f"Summary: {self._clean(redact_clipped(summary, self._truncate_to_length(summary, 180)))}"
                 )
             return f"Evidence chunk: {chunk_id}"
         return None
@@ -1267,7 +1327,6 @@ class AnalystRetrievalPipeline:
             except Exception:
                 logger.warning(
                     "LLMRerank/Ollama imports failed; Analyst reranker disabled.",
-                    exc_info=True,
                 )
                 self.health_report.record(
                     "analyst_reranker_import_failed",
@@ -1352,7 +1411,10 @@ class AnalystRetrievalPipeline:
 
     def _resolve_source_hit(
         self, node_id: str
-    ) -> tuple[str, Any, NormalizedMetadata, str, str | None] | None:
+    ) -> (
+        tuple[str, Any, NormalizedMetadata, str, str, tuple[int | None, int | None]]
+        | None
+    ):
         hit_node = self._get_docstore_node(node_id)
         if hit_node is None:
             return None
@@ -1374,12 +1436,23 @@ class AnalystRetrievalPipeline:
             parent_text = self._node_text(parent_node)
             if not self._is_usable_source(parent_metadata, parent_text):
                 return None
+            start = hit_metadata.raw.get("passage_char_start")
+            end = hit_metadata.raw.get("passage_char_end")
+            if not (
+                parent_metadata.node_id == parent_metadata.chunk_id == parent_id
+                and hit_metadata.raw.get("chunk_id", parent_id) == parent_id
+                and type(start) is int
+                and type(end) is int
+                and 0 <= start < end <= len(clean_embedding_text(parent_text))
+            ):
+                start = end = None
             return (
                 parent_id,
                 parent_node,
                 parent_metadata,
                 parent_text,
                 self._node_text(hit_node),
+                (start, end),
             )
 
         parent_metadata = normalize_metadata(hit_node)
@@ -1387,7 +1460,14 @@ class AnalystRetrievalPipeline:
         if not self._is_usable_source(parent_metadata, parent_text):
             return None
         parent_id = str(parent_metadata.raw.get("chunk_id") or node_id)
-        return parent_id, hit_node, parent_metadata, parent_text, parent_text
+        return (
+            parent_id,
+            hit_node,
+            parent_metadata,
+            parent_text,
+            parent_text,
+            (None, None),
+        )
 
     def _is_usable_source(self, metadata: NormalizedMetadata, text: str) -> bool:
         if not text.strip():
@@ -1577,7 +1657,8 @@ class AnalystRetrievalPipeline:
         char_budget: int,
         *,
         spans: list[EvidenceSpan] | None = None,
-    ) -> str:
+    ) -> tuple[str, int]:
+        """Return the block and its retained length excluding a clipping marker."""
         fitted: list[str] = []
         used = 0
         for line in lines:
@@ -1589,12 +1670,12 @@ class AnalystRetrievalPipeline:
                     used += (1 if fitted else 0) + len(
                         clipped.removesuffix(TRUNCATED_LINE_SUFFIX)
                     )
-                    fitted.append(clipped)
+                    fitted.append(redact_clipped(line, clipped))
                 break
-            fitted.append(line)
+            fitted.append(redact(line))
             used += line_len
         if len(fitted) <= 1:
-            return ""
+            return "", 0
         if spans is not None:
             spans[:] = [
                 span
@@ -1603,7 +1684,7 @@ class AnalystRetrievalPipeline:
             ]
             for span in spans:
                 span.end = min(span.end, used)
-        return "\n".join(fitted)
+        return "\n".join(fitted), used
 
     def _rerank_text(self, candidate: SourceCandidate, query: str = "") -> str:
         evidence_text = candidate.matched_text or candidate.text

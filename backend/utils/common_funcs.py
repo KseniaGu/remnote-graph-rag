@@ -7,6 +7,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from backend.configs.constants import WORKFLOW_LOGGING
+
 
 def write_file(file: Any, path: Path):
     """Writes data to a file with the specified format.
@@ -129,6 +131,12 @@ def _configure_logging() -> None:
 
         logging.root.setLevel(logging.INFO)
         logging.root.addHandler(stream_handler)
+
+        # RedisVL can replace the root handler during a later import.
+        workflow_logger = logging.getLogger(WORKFLOW_LOGGING)
+        workflow_logger.setLevel(logging.INFO)
+        workflow_logger.addHandler(stream_handler)
+        workflow_logger.propagate = False
 
         structlog.configure(
             processors=[

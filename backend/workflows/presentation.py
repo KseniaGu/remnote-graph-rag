@@ -42,6 +42,7 @@ TurnOutcome = Literal[
     "graph",
     "out_of_scope",
     "no_results",
+    "limitation",
     "empty",
     "error",
     "interrupted",

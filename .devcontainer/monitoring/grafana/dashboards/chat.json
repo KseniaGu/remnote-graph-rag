@@ -1,0 +1,192 @@
+{
+  "title": "Chat observability",
+  "uid": "chat-observability",
+  "schemaVersion": 41,
+  "version": 1,
+  "editable": false,
+  "timezone": "browser",
+  "refresh": "10s",
+  "time": { "from": "now-30m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Useful output",
+      "description": "Useful answer or graph deliveries, all terminal nonempty submits, and the share with useful output in the selected range. No data means there are fewer than two usable counter samples per writer and label combination.",
+      "gridPos": {"x":0,"y":0,"w":9,"h":6},
+      "datasource": {"type":"prometheus","uid":"wp2-prometheus"},
+      "targets": [
+        {"refId":"A","editorMode":"code","instant":true,"range":false,"expr":"sum(increase(chat_turns_total{eligibility=\"eligible_success\"}[$__range])) or (0 * sum(increase(chat_turns_total[$__range])))","legendFormat":"Useful deliveries"},
+        {"refId":"B","editorMode":"code","instant":true,"range":false,"expr":"sum(increase(chat_turns_total[$__range]))","legendFormat":"Terminal submits"},
+        {"refId":"C","editorMode":"code","instant":true,"range":false,"expr":"(sum(increase(chat_turns_total{eligibility=\"eligible_success\"}[$__range])) or (0 * sum(increase(chat_turns_total[$__range])))) / (sum(increase(chat_turns_total[$__range])) > 0)","legendFormat":"Useful share"}
+      ],
+      "fieldConfig": {"defaults":{"unit":"short","decimals":1},"overrides":[{"matcher":{"id":"byName","options":"Useful share"},"properties":[{"id":"unit","value":"percentunit"}]}]},
+      "options": {"reduceOptions":{"calcs":["lastNotNull"],"fields":"","values":false},"orientation":"horizontal"}
+    },
+    {
+      "id": 2,
+      "type": "bargauge",
+      "title": "Terminal turns by outcome",
+      "description": "Estimated increments by origin and outcome over the selected range. Excluded outcomes remain visible here.",
+      "gridPos": {"x":9,"y":0,"w":15,"h":6},
+      "datasource": {"type":"prometheus","uid":"wp2-prometheus"},
+      "targets": [
+        {"refId":"A","editorMode":"code","instant":true,"range":false,"expr":"sum by (origin, outcome) (increase(chat_turns_total[$__range]))","legendFormat":"{{origin}} · {{outcome}}"}
+      ],
+      "fieldConfig": {"defaults":{"unit":"short","decimals":1},"overrides":[]},
+      "options": {"reduceOptions":{"calcs":["lastNotNull"],"fields":"","values":false},"orientation":"horizontal"}
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Delivery-failure alert inputs",
+      "description": "Rolling ten-minute service-failure and eligible-turn counts. Eligible turns are useful deliveries plus service failures. The rule requires at least 3 failures and at least a 20% failure share for 5 minutes.",
+      "gridPos": {"x":0,"y":6,"w":24,"h":7},
+      "datasource": {"type":"prometheus","uid":"wp2-prometheus"},
+      "targets": [
+        {"refId":"A","editorMode":"code","instant":false,"range":true,"expr":"sum(increase(chat_turns_total{eligibility=\"service_failure\"}[10m])) or (0 * sum(increase(chat_turns_total{eligibility=~\"eligible_success|service_failure\"}[10m])))","legendFormat":"Service failures"},
+        {"refId":"B","editorMode":"code","instant":false,"range":true,"expr":"sum(increase(chat_turns_total{eligibility=~\"eligible_success|service_failure\"}[10m]))","legendFormat":"Eligible turns"}
+      ],
+      "fieldConfig": {"defaults":{"unit":"short","decimals":1},"overrides":[]},
+      "options": {"legend":{"displayMode":"list","placement":"bottom"},"tooltip":{"mode":"multi","sort":"desc"}}
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "First useful output and terminal delivery",
+      "description": "Server submit-handler timing by origin. Error-only output contributes only to terminal timing. Percentiles require compatible buckets with observations in the rate window.",
+      "gridPos": {"x":0,"y":13,"w":15,"h":8},
+      "datasource": {"type":"prometheus","uid":"wp2-prometheus"},
+      "targets": [
+        {"refId":"A","editorMode":"code","instant":false,"range":true,"expr":"histogram_quantile(0.5, sum by (le, origin) (rate(chat_first_useful_duration_seconds_bucket[$__rate_interval])))","legendFormat":"{{origin}} · first useful p50"},
+        {"refId":"B","editorMode":"code","instant":false,"range":true,"expr":"histogram_quantile(0.95, sum by (le, origin) (rate(chat_first_useful_duration_seconds_bucket[$__rate_interval])))","legendFormat":"{{origin}} · first useful p95"},
+        {"refId":"C","editorMode":"code","instant":false,"range":true,"expr":"histogram_quantile(0.5, sum by (le, origin) (rate(chat_delivery_duration_seconds_bucket[$__rate_interval])))","legendFormat":"{{origin}} · terminal p50"},
+        {"refId":"D","editorMode":"code","instant":false,"range":true,"expr":"histogram_quantile(0.95, sum by (le, origin) (rate(chat_delivery_duration_seconds_bucket[$__rate_interval])))","legendFormat":"{{origin}} · terminal p95"}
+      ],
+      "fieldConfig": {"defaults":{"unit":"s","min":0},"overrides":[]},
+      "options": {"legend":{"displayMode":"list","placement":"bottom"},"tooltip":{"mode":"multi","sort":"desc"}}
+    },
+    {
+      "id": 5,
+      "type": "bargauge",
+      "title": "Delivery timing observations",
+      "description": "Estimated histogram observations in the selected range. A missing first-useful series means no qualifying observations were available.",
+      "gridPos": {"x":15,"y":13,"w":9,"h":8},
+      "datasource": {"type":"prometheus","uid":"wp2-prometheus"},
+      "targets": [
+        {"refId":"A","editorMode":"code","instant":true,"range":false,"expr":"sum by (origin) (increase(chat_first_useful_duration_seconds_count[$__range]))","legendFormat":"{{origin}} · first useful"},
+        {"refId":"B","editorMode":"code","instant":true,"range":false,"expr":"sum by (origin) (increase(chat_delivery_duration_seconds_count[$__range]))","legendFormat":"{{origin}} · terminal"}
+      ],
+      "fieldConfig": {"defaults":{"unit":"short","decimals":1},"overrides":[]},
+      "options": {"reduceOptions":{"calcs":["lastNotNull"],"fields":"","values":false},"orientation":"horizontal"}
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Admission duration",
+      "description": "Time spent in the actual admission attempt, including waits and unsuccessful attempts. Grouped by admission result.",
+      "gridPos": {"x":0,"y":21,"w":15,"h":7},
+      "datasource": {"type":"prometheus","uid":"wp2-prometheus"},
+      "targets": [
+        {"refId":"A","editorMode":"code","instant":false,"range":true,"expr":"histogram_quantile(0.5, sum by (le, result) (rate(chat_admission_duration_seconds_bucket[$__rate_interval])))","legendFormat":"{{result}} p50"},
+        {"refId":"B","editorMode":"code","instant":false,"range":true,"expr":"histogram_quantile(0.95, sum by (le, result) (rate(chat_admission_duration_seconds_bucket[$__rate_interval])))","legendFormat":"{{result}} p95"}
+      ],
+      "fieldConfig": {"defaults":{"unit":"s","min":0},"overrides":[]},
+      "options": {"legend":{"displayMode":"list","placement":"bottom"},"tooltip":{"mode":"multi","sort":"desc"}}
+    },
+    {
+      "id": 7,
+      "type": "bargauge",
+      "title": "Admission observations",
+      "description": "Estimated admission timing observations in the selected range.",
+      "gridPos": {"x":15,"y":21,"w":9,"h":7},
+      "datasource": {"type":"prometheus","uid":"wp2-prometheus"},
+      "targets": [
+        {"refId":"A","editorMode":"code","instant":true,"range":false,"expr":"sum by (result) (increase(chat_admission_duration_seconds_count[$__range]))","legendFormat":"{{result}}"}
+      ],
+      "fieldConfig": {"defaults":{"unit":"short","decimals":1},"overrides":[]},
+      "options": {"reduceOptions":{"calcs":["lastNotNull"],"fields":"","values":false},"orientation":"horizontal"}
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Agent and tool stage duration",
+      "description": "Inclusive server stage timing grouped by kind and stage across outcomes. Nested timings overlap. Use the stage counts and terminal logs to locate repeated or interrupted invocations.",
+      "gridPos": {"x":0,"y":28,"w":15,"h":9},
+      "datasource": {"type":"prometheus","uid":"wp2-prometheus"},
+      "targets": [
+        {"refId":"A","editorMode":"code","instant":false,"range":true,"expr":"histogram_quantile(0.5, sum by (le, kind, stage) (rate(chat_stage_duration_seconds_bucket[$__rate_interval])))","legendFormat":"{{kind}} · {{stage}} p50"},
+        {"refId":"B","editorMode":"code","instant":false,"range":true,"expr":"histogram_quantile(0.95, sum by (le, kind, stage) (rate(chat_stage_duration_seconds_bucket[$__rate_interval])))","legendFormat":"{{kind}} · {{stage}} p95"}
+      ],
+      "fieldConfig": {"defaults":{"unit":"s","min":0},"overrides":[]},
+      "options": {"legend":{"displayMode":"list","placement":"bottom"},"tooltip":{"mode":"multi","sort":"desc"}}
+    },
+    {
+      "id": 9,
+      "type": "bargauge",
+      "title": "Closed stage observations",
+      "description": "Estimated invocation counts in the selected range. Repeated agent runs each contribute one observation.",
+      "gridPos": {"x":15,"y":28,"w":9,"h":9},
+      "datasource": {"type":"prometheus","uid":"wp2-prometheus"},
+      "targets": [
+        {"refId":"A","editorMode":"code","instant":true,"range":false,"expr":"sum by (kind, stage, outcome) (increase(chat_stage_duration_seconds_count[$__range]))","legendFormat":"{{kind}} · {{stage}} · {{outcome}}"}
+      ],
+      "fieldConfig": {"defaults":{"unit":"short","decimals":1},"overrides":[]},
+      "options": {"reduceOptions":{"calcs":["lastNotNull"],"fields":"","values":false},"orientation":"horizontal"}
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Provider attempts and reservation rejections",
+      "description": "Application dispatches per minute by provider, role, result and initial or retry attempt. A rejected reservation prevented dispatch. Provider-internal retries are outside this boundary.",
+      "gridPos": {"x":0,"y":37,"w":12,"h":9},
+      "datasource": {"type":"prometheus","uid":"wp2-prometheus"},
+      "targets": [
+        {"refId":"A","editorMode":"code","instant":false,"range":true,"expr":"60 * sum by (kind, provider, role, result, attempt) (rate(chat_provider_attempts_total[$__rate_interval]))","legendFormat":"{{kind}} · {{provider}} · {{role}} · {{result}} · {{attempt}}"},
+        {"refId":"B","editorMode":"code","instant":false,"range":true,"expr":"60 * sum by (kind, provider, role) (rate(chat_reservations_rejected_total[$__rate_interval]))","legendFormat":"{{kind}} · {{provider}} · {{role}} · reservation rejected"}
+      ],
+      "fieldConfig": {"defaults":{"unit":"suffix:/min","min":0},"overrides":[]},
+      "options": {"legend":{"displayMode":"list","placement":"bottom"},"tooltip":{"mode":"multi","sort":"desc"}}
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Fallbacks and length stops",
+      "description": "Rates per minute of observed fallback transitions and length stops from response metadata.",
+      "gridPos": {"x":12,"y":37,"w":12,"h":9},
+      "datasource": {"type":"prometheus","uid":"wp2-prometheus"},
+      "targets": [
+        {"refId":"A","editorMode":"code","instant":false,"range":true,"expr":"60 * sum by (cause) (rate(chat_fallbacks_total[$__rate_interval]))","legendFormat":"Fallback · {{cause}}"},
+        {"refId":"B","editorMode":"code","instant":false,"range":true,"expr":"60 * sum by (provider, role) (rate(chat_length_stops_total[$__rate_interval]))","legendFormat":"Length stop · {{provider}} · {{role}}"}
+      ],
+      "fieldConfig": {"defaults":{"unit":"suffix:/min","min":0},"overrides":[]},
+      "options": {"legend":{"displayMode":"list","placement":"bottom"},"tooltip":{"mode":"multi","sort":"desc"}}
+    },
+    {
+      "id": 12,
+      "type": "bargauge",
+      "title": "Token coverage by field",
+      "description": "Estimated turns by field and coverage in the selected range. Observed includes known zero. Partial, unknown and not-applicable observations remain visible here.",
+      "gridPos": {"x":0,"y":46,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"wp2-prometheus"},
+      "targets": [
+        {"refId":"A","editorMode":"code","instant":true,"range":false,"expr":"sum by (field, coverage) (increase(chat_token_coverage_total[$__range]))","legendFormat":"{{field}} · {{coverage}}"}
+      ],
+      "fieldConfig": {"defaults":{"unit":"short","decimals":1},"overrides":[]},
+      "options": {"reduceOptions":{"calcs":["lastNotNull"],"fields":"","values":false},"orientation":"horizontal"}
+    },
+    {
+      "id": 13,
+      "type": "bargauge",
+      "title": "Tokens from fully observed turns",
+      "description": "Estimated token totals in the selected range, separately by field. Tokens are unavailable when this panel has no data. See the adjacent coverage counts before comparing totals.",
+      "gridPos": {"x":12,"y":46,"w":12,"h":8},
+      "datasource": {"type":"prometheus","uid":"wp2-prometheus"},
+      "targets": [
+        {"refId":"A","editorMode":"code","instant":true,"range":false,"expr":"sum by (field) (increase(chat_tokens_total[$__range]))","legendFormat":"{{field}}"}
+      ],
+      "fieldConfig": {"defaults":{"unit":"short","decimals":1},"overrides":[]},
+      "options": {"reduceOptions":{"calcs":["lastNotNull"],"fields":"","values":false},"orientation":"horizontal"}
+    }
+  ]
+}
